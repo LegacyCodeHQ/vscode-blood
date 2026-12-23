@@ -2,10 +2,11 @@ name: vscode release
 
 # Push a tag such as `vscode/v0.0.1` to release the VS Code extension in extensions/vscode:
 # - VS Code Marketplace: legacycodehq.blood, deployed to the `vscode-marketplace` environment
+# - Open VSX: legacycodehq.blood, deployed to the `open-vsx` environment
 # - GitHub: a release with the .vsix attached
-# The Marketplace trusts this workflow file and that environment by name (its Trusted Publishing
-# policy `vscode-release`), so no token is stored. Renaming either breaks publishing until the
-# policy is updated.
+# The Marketplace (its Trusted Publishing policy `vscode-release`) and Open VSX (its trusted
+# publisher) trust this workflow file and those environments by name, so no token is stored.
+# Renaming any of them breaks publishing until the stores are updated.
 on:
   push:
     tags: ['vscode/v*']
@@ -59,8 +60,26 @@ jobs:
           name: vsix
       - run: npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath "blood-${{ needs.verify.outputs.version }}.vsix"
 
+  publish-open-vsx:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: open-vsx
+      url: https://open-vsx.org/extension/legacycodehq/blood
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+      - run: npx --yes ovsx@1.5.0 publish "blood-${{ needs.verify.outputs.version }}.vsix" --trusted-publishing
+
   github-release:
-    needs: [verify, publish-marketplace]
+    needs: [verify, publish-marketplace, publish-open-vsx]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -78,6 +97,7 @@ jobs:
           notes="The Blood extension for VS Code.
 
           - VS Code Marketplace: [legacycodehq.blood](https://marketplace.visualstudio.com/items?itemName=legacycodehq.blood)
+          - Open VSX: [legacycodehq.blood](https://open-vsx.org/extension/legacycodehq/blood)
           - The .vsix below, for installing by hand with **Install from VSIX…**"
           gh release create "$GITHUB_REF_NAME" "blood-$VERSION.vsix" --verify-tag \
             --title "vscode $VERSION" --notes "$notes"

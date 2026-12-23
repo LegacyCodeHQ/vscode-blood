@@ -49,4 +49,5 @@ and is tested with. Pushing a tag such as `vscode/v0.0.20`, matching the version
 `package.json`, runs `.github/workflows/vscode-release.yml`. It tests and
 packages the extension, publishes the package to the VS Code Marketplace as the
 `vscode-marketplace` deployment, through the publisher's Trusted Publishing
-policy `vscode-release`, and attaches it to a GitHub release.
+policy `vscode-release`, and to Open VSX as the `open-vsx` deployment, through
+its trusted publisher. It then attaches the package to a GitHub release.
