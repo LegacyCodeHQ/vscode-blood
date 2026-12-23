@@ -4,7 +4,7 @@ name: vscode release
 # - VS Code Marketplace: legacycodehq.blood, deployed to the `vscode-marketplace` environment
 # - Open VSX: legacycodehq.blood, deployed to the `open-vsx` environment
 # - GitHub: a release with the .vsix attached
-# The Marketplace (its Trusted Publishing policy `vscode-release`) and Open VSX (its trusted
+# The Marketplace (its Trusted Publishing policy `blood-vscode-release`) and Open VSX (its trusted
 # publisher) trust this workflow file and those environments by name, so no token is stored.
 # Renaming any of them breaks publishing until the stores are updated.
 on:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   verify:
-    if: github.repository == 'LegacyCodeHQ/tree-sitter-blood'
+    if: github.repository == 'LegacyCodeHQ/vscode-blood'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}

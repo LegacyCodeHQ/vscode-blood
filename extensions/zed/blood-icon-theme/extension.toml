@@ -4,4 +4,4 @@ version = "0.0.1"
 schema_version = 1
 authors = ["Legacy Code Headquarters (OPC) Private Limited"]
 description = "Zed's default file icons with the Blood drop for .blood files."
-repository = "https://github.com/LegacyCodeHQ/tree-sitter-blood"
+repository = "https://github.com/LegacyCodeHQ/vscode-blood"

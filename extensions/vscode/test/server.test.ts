@@ -24,7 +24,7 @@ test("the pinned server version is the server's version", () => {
 
 test("release URLs name the tag and the platform's archive", () => {
   expect(releaseUrl("0.0.1", "aarch64-apple-darwin")).toBe(
-    "https://github.com/LegacyCodeHQ/tree-sitter-blood/releases/download/blood-language-server%2Fv0.0.1/blood-language-server-aarch64-apple-darwin.tar.gz");
+    "https://github.com/LegacyCodeHQ/vscode-blood/releases/download/blood-language-server%2Fv0.0.1/blood-language-server-aarch64-apple-darwin.tar.gz");
   expect(releaseUrl("0.0.1", "x86_64-pc-windows-msvc")).toEndWith("/blood-language-server-x86_64-pc-windows-msvc.zip");
 });
 

@@ -8,7 +8,7 @@ keywords = [ "incremental", "parsing", "tree-sitter", "blood" ]
 license = "Apache-2.0"
 name = "tree-sitter-blood"
 readme = "README.md"
-repository = "https://github.com/LegacyCodeHQ/tree-sitter-blood"
+repository = "https://github.com/LegacyCodeHQ/vscode-blood"
 version = "0.0.2"
 
 build = "bindings/rust/build.rs"

@@ -15,7 +15,7 @@ import { promisify } from "node:util";
 export const SERVER_VERSION = "0.0.2";
 
 const SERVER = "blood-language-server";
-const REPOSITORY = "LegacyCodeHQ/tree-sitter-blood";
+const REPOSITORY = "LegacyCodeHQ/vscode-blood";
 
 /** The release archive's target name for a platform, as the release workflow builds it. */
 export function target(platform: string, arch: string): string | undefined {

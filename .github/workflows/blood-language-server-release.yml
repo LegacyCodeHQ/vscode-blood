@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   verify:
-    if: github.repository == 'LegacyCodeHQ/tree-sitter-blood'
+    if: github.repository == 'LegacyCodeHQ/vscode-blood'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
