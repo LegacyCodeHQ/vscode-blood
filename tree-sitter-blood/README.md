@@ -3,10 +3,10 @@
 A [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammar for the
 [Blood programming language](https://github.com/anomalyco/blood).
 
-> **Legacy grammar.** Use
-> [Anomaly's official Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood)
-> for new integrations. This grammar stays in the repository while the
-> standalone server depends on it.
+> **No longer maintained.** Use
+> [Anomaly's official Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood).
+> This grammar targets Blood 0.0.2 and stays in the repository only because
+> `blood-language-server` is built on it.
 
 ## Installation
 

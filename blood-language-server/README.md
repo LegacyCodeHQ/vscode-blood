@@ -1,5 +1,9 @@
 # Blood Language Server
 
+> **Critical fixes only.** Blood's compiler now has its own language server,
+> `blood lsp`. This one remains the default in our VS Code extension because it
+> also provides completion, find references and semantic colors.
+
 A language server for [Blood](https://github.com/anomalyco/blood), built on the
 Tree-sitter grammar in [`tree-sitter-blood/`](../tree-sitter-blood).
 
