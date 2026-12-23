@@ -3,9 +3,10 @@
 A [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammar for the
 [Blood programming language](https://github.com/anomalyco/blood).
 
-> **Preview.** Blood's compiler and language docs are not public yet. The
-> grammar recognizes the syntax Blood's own code uses (see Target below), and
-> will be checked against the compiler once it ships.
+> **Legacy grammar.** Use
+> [Anomaly's official Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood)
+> for new integrations. This grammar stays in the repository while the
+> standalone server and existing Zed extension depend on it.
 
 ## Installation
 
@@ -35,8 +36,8 @@ Blood 0.0.2, as written in code built with that compiler:
 - [anomalyco/psychoscript](https://github.com/anomalyco/psychoscript) at
   `b0457eb`, the commit thorn pins, including `blood/ARCHITECTURE.md`
 
-Syntax is added only when these sources use it. Results will be checked against
-Blood's own parser once the compiler is released.
+These sources describe the syntax targeted by this grammar. The compiler and
+first-party editor tooling are available in [Blood v0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19).
 
 ## To revisit when the compiler ships
 
