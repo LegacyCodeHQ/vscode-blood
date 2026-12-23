@@ -25,6 +25,14 @@ test("the VS Code types are no newer than the VS Code versions the extension sup
   expect(types).toBe(engine);
 });
 
+test("the manifest registers the bundled TextMate grammar for Blood", () => {
+  const [grammar] = manifest.contributes.grammars;
+  expect(grammar.language).toBe(manifest.contributes.languages[0].id);
+  expect(grammar.scopeName).toBe("source.blood");
+  expect(JSON.parse(read(grammar.path)).scopeName).toBe(grammar.scopeName);
+  expect(read("syntaxes/LICENSE")).toContain("Copyright (c) 2026 Anomaly");
+});
+
 test("the bundle the manifest names is what the build writes", () => {
   expect(manifest.main).toBe("./dist/extension.js");
   expect(manifest.scripts.build).toContain("--outfile dist/extension.js");

@@ -1,7 +1,7 @@
 {
   "name": "blood",
   "displayName": "Blood",
-  "description": "Blood language support: go-to-definition, references, hover, completion, and a file icon.",
+  "description": "Blood language support with syntax highlighting, a language server, and a file icon.",
   "version": "0.0.1",
   "publisher": "legacycodehq",
   "icon": "images/icon.png",
@@ -38,6 +38,13 @@
           "light": "./icons/blood.svg",
           "dark": "./icons/blood.svg"
         }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "blood",
+        "scopeName": "source.blood",
+        "path": "./syntaxes/blood.tmLanguage.json"
       }
     ],
     "configuration": {

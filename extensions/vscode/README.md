@@ -6,10 +6,13 @@ For `.blood` files, the extension provides:
 
 - go-to-definition, find references, highlighting a symbol's uses, hover and
   completion, through `blood-language-server`
-- bracket matching, comment toggling and a file icon
+- syntax highlighting, bracket matching, comment toggling and a file icon
 
-Syntax colors will come from the language server's semantic tokens, since VS
-Code does not use Tree-sitter grammars.
+Basic syntax highlighting is available with either server or with no server
+running. The extension bundles Anomaly's
+[TextMate grammar from Blood v0.0.19](https://github.com/anomalyco/blood/tree/v0.0.19/editors/textmate)
+under its [MIT license](syntaxes/LICENSE). When updating it, copy the upstream
+grammar and associated license together and update the version linked here.
 
 ## Language server
 
@@ -17,8 +20,8 @@ To try the compiler's built-in server, install Blood, set
 `blood.server.backend` to `compiler`, and reload the VS Code window. The
 extension launches `blood lsp` using Blood on PATH or the executable you set
 in `blood.server.path`. Blood v0.0.19 provides diagnostics, hover,
-go-to-definition, symbols, and folding. Completion, references, document
-highlights, and semantic syntax colors depend on the selected server.
+go-to-definition, symbols, and folding. The standalone server also provides
+completion, references, document highlights, and semantic tokens.
 
 By default the extension starts `blood-language-server` from the `blood.server.path`
 setting, else from your PATH. Otherwise it downloads the server for your

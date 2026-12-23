@@ -1,4 +1,4 @@
-# Only the bundled extension, its manifest, configuration, icons and license ship.
+# Keep source, tests, and build inputs out of the extension package.
 src/**
 test/**
 node_modules/**
