@@ -29,17 +29,6 @@ jobs:
       - uses: actions/checkout@v6
       - run: cargo test -p blood-language-server
 
-  zed-blood-icon-theme:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      # The icon theme's tests need no installed packages.
-      - uses: ./.github/actions/setup-node-bun
-        with:
-          install: 'false'
-      - run: bun run test
-        working-directory: extensions/zed/blood-icon-theme
-
   vscode:
     runs-on: ubuntu-latest
     steps:

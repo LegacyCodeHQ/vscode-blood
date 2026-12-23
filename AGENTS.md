@@ -5,7 +5,6 @@ This repository holds Blood language tooling, one project per folder:
 - `tree-sitter-blood/`: the Tree-sitter grammar, published to npm as
   `@legacycodehq/tree-sitter-blood`. Run its commands from there.
 - `blood-language-server/`: the Rust language server.
-- `extensions/zed/blood-icon-theme/`: the Zed icon theme with the Blood file icon.
 - `extensions/vscode/`: the VS Code extension.
 
 ## Before adding syntax

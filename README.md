@@ -1,30 +1,24 @@
-# Blood Language Tooling
+# Blood for VS Code
 
-Editor tooling for the [Blood programming language](https://github.com/anomalyco/blood).
-
-Blood's compiler and first-party editor tooling are now public.
-Our maintenance focus is the VS Code extension. It supports the standalone
-server and can opt into the compiler's built-in `blood lsp`.
+A VS Code extension for the [Blood programming language](https://github.com/anomalyco/blood).
+Install it from the
+[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=legacycodehq.blood)
+or [Open VSX](https://open-vsx.org/extension/legacycodehq/blood).
 
 ![Thorn's Blood code in VS Code with the Blood extension: syntax colors and the red drop file icon](docs/vscode.png)
 
 ## Projects
 
-- [`extensions/vscode/`](extensions/vscode): the maintained VS Code extension.
-- [`tree-sitter-blood/`](tree-sitter-blood): the legacy grammar used by the
-  standalone server. Use
-  [Anomaly's Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood)
-  for new integrations.
-- [`extensions/zed/blood-icon-theme/`](extensions/zed/blood-icon-theme): a Zed
-  icon theme with the Blood file icon.
-- [`blood-language-server/`](blood-language-server): the standalone server
-  used by existing installs.
+- [`extensions/vscode/`](extensions/vscode): the VS Code extension, which this
+  repository maintains. It uses the standalone server by default and can use the
+  compiler's built-in `blood lsp` instead.
+- [`blood-language-server/`](blood-language-server): the standalone server. It
+  gets critical fixes only.
+- [`tree-sitter-blood/`](tree-sitter-blood): the grammar the standalone server
+  uses. It is no longer maintained; use
+  [Anomaly's Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood).
 
 For Zed, use [Anomaly's extension](https://github.com/anomalyco/blood/tree/dev/editors/zed).
-
-Local contribution drafts cover
-[Zed's compiler-server integration](docs/upstream-zed-lsp.md) and
-[references and completion in `blood lsp`](docs/upstream-lsp-features.md).
 
 ## Development
 

@@ -1,9 +1,5 @@
 name: Set up Node and Bun
 description: Installs Node 24 and Bun 1.4.4, then the workspace's packages with `bun ci`.
-inputs:
-  install:
-    description: Run `bun ci` to install the workspace's packages.
-    default: 'true'
 runs:
   using: composite
   steps:
@@ -14,7 +10,6 @@ runs:
     - uses: oven-sh/setup-bun@v2
       with:
         bun-version: '1.4.4'
-    - if: inputs.install == 'true'
-      run: bun ci
+    - run: bun ci
       shell: bash
       working-directory: ${{ github.workspace }}
