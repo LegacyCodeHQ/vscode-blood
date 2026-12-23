@@ -43,10 +43,16 @@
     "configuration": {
       "title": "Blood",
       "properties": {
+        "blood.server.backend": {
+          "type": "string",
+          "enum": ["standalone", "compiler"],
+          "default": "standalone",
+          "markdownDescription": "Use the standalone `blood-language-server` or the compiler's built-in `blood lsp`. Reload the window after changing this setting."
+        },
         "blood.server.path": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Path to `blood-language-server`. Leave empty to use the one on your PATH."
+          "markdownDescription": "Path to the selected backend's executable, `blood-language-server` or `blood`. Leave empty to look on PATH."
         }
       }
     }

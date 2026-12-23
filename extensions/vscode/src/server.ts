@@ -35,16 +35,28 @@ export function releaseUrl(version: string, target: string): string {
   return `https://github.com/${REPOSITORY}/releases/download/${tag}/${SERVER}-${target}.${archive}`;
 }
 
-function executable(platform: string): string {
-  return platform === "win32" ? `${SERVER}.exe` : SERVER;
+function executable(platform: string, name = SERVER): string {
+  return platform === "win32" ? `${name}.exe` : name;
 }
 
 /** The server on PATH, if there is one. */
-export function findOnPath(path: string | undefined, platform: string): string | undefined {
+export function findOnPath(path: string | undefined, platform: string, name = SERVER): string | undefined {
   for (const directory of (path ?? "").split(delimiter)) {
-    const candidate = join(directory, executable(platform));
+    const candidate = join(directory, executable(platform, name));
     if (directory && existsSync(candidate)) return candidate;
   }
+}
+
+export function compilerServer(
+  configured: string | undefined,
+  path: string | undefined,
+  platform: string,
+): { command: string; args: string[] } {
+  const command = configured || findOnPath(path, platform, "blood");
+  if (!command) {
+    throw new Error("Install Blood and add it to PATH, or set blood.server.path to the Blood executable.");
+  }
+  return { command, args: ["lsp"] };
 }
 
 /**

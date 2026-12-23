@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "../src/server.ts";
+import { delimiter, join } from "node:path";
+import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "../src/server.ts";
 
 const repo = join(import.meta.dir, "../../..");
 const scratch = mkdtempSync(join(tmpdir(), "blood-vscode-"));
@@ -34,6 +34,22 @@ test("the server on PATH is found", () => {
   writeFileSync(join(bin, "blood-language-server"), "");
   expect(findOnPath(`/nowhere:${bin}`, "darwin")).toBe(join(bin, "blood-language-server"));
   expect(findOnPath("/nowhere", "darwin")).toBeUndefined();
+});
+
+test("the compiler backend launches Blood with the lsp subcommand", () => {
+  const bin = join(scratch, "compiler-bin");
+  mkdirSync(bin);
+  const blood = join(bin, "blood");
+  writeFileSync(blood, "");
+  expect(compilerServer(undefined, ["/nowhere", bin].join(delimiter), "darwin"))
+    .toEqual({ command: blood, args: ["lsp"] });
+  expect(compilerServer("/custom/blood", bin, "darwin"))
+    .toEqual({ command: "/custom/blood", args: ["lsp"] });
+
+  const bloodExe = join(bin, "blood.exe");
+  writeFileSync(bloodExe, "");
+  expect(compilerServer(undefined, bin, "win32")).toEqual({ command: bloodExe, args: ["lsp"] });
+  expect(() => compilerServer(undefined, "", "darwin")).toThrow("set blood.server.path");
 });
 
 test("a download is unpacked, made executable, reused, and replaces older versions", async () => {

@@ -13,7 +13,14 @@ Code does not use Tree-sitter grammars.
 
 ## Language server
 
-The extension starts `blood-language-server` from the `blood.server.path`
+To try the compiler's built-in server, install Blood, set
+`blood.server.backend` to `compiler`, and reload the VS Code window. The
+extension launches `blood lsp` using Blood on PATH or the executable you set
+in `blood.server.path`. Blood v0.0.19 provides diagnostics, hover,
+go-to-definition, symbols, and folding. Completion, references, document
+highlights, and semantic syntax colors depend on the selected server.
+
+By default the extension starts `blood-language-server` from the `blood.server.path`
 setting, else from your PATH. Otherwise it downloads the server for your
 platform once, from the GitHub release tagged
 `blood-language-server/v<version>`, into the extension's storage, and removes

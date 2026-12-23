@@ -1,16 +1,10 @@
-// Starts blood-language-server for Blood files.
-//
-// The server comes from the `blood.server.path` setting, else from PATH, else from the GitHub
-// release this extension pins, downloaded once into the extension's storage.
-
 import { ProgressLocation, window, workspace, type ExtensionContext } from "vscode";
 import { LanguageClient, type LanguageClientOptions, type ServerOptions } from "vscode-languageclient/node";
-import { findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
+import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
 let client: LanguageClient | undefined;
 
-async function serverCommand(context: ExtensionContext): Promise<string> {
-  const configured = workspace.getConfiguration("blood").get<string>("server.path");
+async function standaloneCommand(context: ExtensionContext, configured: string | undefined): Promise<string> {
   if (configured) return configured;
   const onPath = findOnPath(process.env.PATH, process.platform);
   if (onPath) return onPath;
@@ -27,14 +21,17 @@ async function serverCommand(context: ExtensionContext): Promise<string> {
 }
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  let command: string;
+  const settings = workspace.getConfiguration("blood");
+  const configured = settings.get<string>("server.path");
+  let serverOptions: ServerOptions;
   try {
-    command = await serverCommand(context);
+    serverOptions = settings.get("server.backend") === "compiler"
+      ? compilerServer(configured, process.env.PATH, process.platform)
+      : { command: await standaloneCommand(context, configured) };
   } catch (error) {
     window.showErrorMessage(`Blood: ${error instanceof Error ? error.message : error}`);
     return;
   }
-  const serverOptions: ServerOptions = { command };
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ language: "blood" }],
   };
