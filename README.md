@@ -12,15 +12,15 @@ server and can opt into the compiler's built-in `blood lsp`.
 
 - [`extensions/vscode/`](extensions/vscode): the maintained VS Code extension.
 - [`tree-sitter-blood/`](tree-sitter-blood): the legacy grammar used by the
-  standalone server and our Zed extension. Use
+  standalone server. Use
   [Anomaly's Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood)
   for new integrations.
-- [`extensions/zed/blood/`](extensions/zed/blood): our Zed extension during
-  the transition to [Anomaly's extension](https://github.com/anomalyco/blood/tree/v0.0.19/editors/zed).
 - [`extensions/zed/blood-icon-theme/`](extensions/zed/blood-icon-theme): a Zed
   icon theme with the Blood file icon.
 - [`blood-language-server/`](blood-language-server): the standalone server
   used by existing installs.
+
+For Zed, use [Anomaly's extension](https://github.com/anomalyco/blood/tree/dev/editors/zed).
 
 Local contribution drafts cover
 [Zed's compiler-server integration](docs/upstream-zed-lsp.md) and

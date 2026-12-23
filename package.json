@@ -4,7 +4,6 @@
   "description": "Language tooling for Blood",
   "workspaces": [
     "tree-sitter-blood",
-    "extensions/zed/blood",
     "extensions/zed/blood-icon-theme",
     "extensions/vscode"
   ],

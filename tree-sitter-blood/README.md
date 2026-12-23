@@ -6,7 +6,7 @@ A [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammar for the
 > **Legacy grammar.** Use
 > [Anomaly's official Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood)
 > for new integrations. This grammar stays in the repository while the
-> standalone server and existing Zed extension depend on it.
+> standalone server depends on it.
 
 ## Installation
 

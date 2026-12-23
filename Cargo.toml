@@ -1,5 +1,3 @@
 [workspace]
 members = ["tree-sitter-blood", "blood-language-server"]
-# Zed builds the extension on its own, for WebAssembly.
-exclude = ["extensions/zed/blood"]
 resolver = "3"

@@ -18,13 +18,6 @@
         "typescript": "^7.0.2",
       },
     },
-    "extensions/zed/blood": {
-      "name": "@legacycodehq/zed-blood",
-      "devDependencies": {
-        "@legacycodehq/tree-sitter-blood": "workspace:*",
-        "tree-sitter": "^0.25.0",
-      },
-    },
     "extensions/zed/blood-icon-theme": {
       "name": "@legacycodehq/zed-blood-icon-theme",
     },
@@ -75,8 +68,6 @@
     "@isaacs/nonrecursive-glob-match": ["@isaacs/nonrecursive-glob-match@1.1.0", "", {}, "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw=="],
 
     "@legacycodehq/tree-sitter-blood": ["@legacycodehq/tree-sitter-blood@workspace:tree-sitter-blood"],
-
-    "@legacycodehq/zed-blood": ["@legacycodehq/zed-blood@workspace:extensions/zed/blood"],
 
     "@legacycodehq/zed-blood-icon-theme": ["@legacycodehq/zed-blood-icon-theme@workspace:extensions/zed/blood-icon-theme"],
 

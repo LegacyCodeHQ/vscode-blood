@@ -4,8 +4,8 @@ name: blood-language-server release
 # same commit, to:
 # - crates.io: blood-language-server, deployed to the `blood-language-server-crates-io`
 #   environment, for `cargo install blood-language-server`
-# - GitHub: a pre-release with a binary archive for each platform. The Zed extension downloads
-#   them by these names.
+# - GitHub: a pre-release with a binary archive for each platform. The VS Code extension
+#   downloads them by these names.
 # crates.io trusts this workflow file and that environment by name, so no token is stored.
 # Renaming either breaks publishing until crates.io is updated.
 on:

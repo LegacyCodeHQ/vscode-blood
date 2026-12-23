@@ -29,17 +29,6 @@ jobs:
       - uses: actions/checkout@v6
       - run: cargo test -p blood-language-server
 
-  zed-blood:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          # The Zed extension test reads the pinned grammar commit from history.
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-node-bun
-      - run: bun run test
-        working-directory: extensions/zed/blood
-
   zed-blood-icon-theme:
     runs-on: ubuntu-latest
     steps:
