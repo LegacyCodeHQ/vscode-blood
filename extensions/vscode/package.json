@@ -2,7 +2,7 @@
   "name": "blood",
   "displayName": "Blood",
   "description": "Blood language support with syntax highlighting, a language server, and a file icon.",
-  "version": "0.0.1",
+  "version": "0.0.20",
   "publisher": "legacycodehq",
   "icon": "images/icon.png",
   "galleryBanner": {

@@ -10,7 +10,7 @@ For `.blood` files, the extension provides:
 
 Basic syntax highlighting is available with either server or with no server
 running. The extension bundles Anomaly's
-[TextMate grammar from Blood v0.0.19](https://github.com/anomalyco/blood/tree/v0.0.19/editors/textmate)
+[TextMate grammar from Blood v0.0.20](https://github.com/anomalyco/blood/tree/v0.0.20/editors/textmate)
 under its [MIT license](syntaxes/LICENSE). When updating it, copy the upstream
 grammar and associated license together and update the version linked here.
 
@@ -19,7 +19,7 @@ grammar and associated license together and update the version linked here.
 To try the compiler's built-in server, install Blood, set
 `blood.server.backend` to `compiler`, and reload the VS Code window. The
 extension launches `blood lsp` using Blood on PATH or the executable you set
-in `blood.server.path`. Blood v0.0.19 provides diagnostics, hover,
+in `blood.server.path`. Blood v0.0.20 provides diagnostics, hover,
 go-to-definition, symbols, and folding. The standalone server also provides
 completion, references, document highlights, and semantic tokens.
 
@@ -44,7 +44,8 @@ VS Code's Extensions view: **…** → **Install from VSIX…**.
 
 ## Releases
 
-Pushing a tag such as `vscode/v0.0.1`, matching the version in
+The extension's version matches the Blood release it bundles the grammar from
+and is tested with. Pushing a tag such as `vscode/v0.0.20`, matching the version in
 `package.json`, runs `.github/workflows/vscode-release.yml`. It tests and
 packages the extension, publishes the package to the VS Code Marketplace as the
 `vscode-marketplace` deployment, through the publisher's Trusted Publishing

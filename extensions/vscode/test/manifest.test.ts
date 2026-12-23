@@ -33,6 +33,11 @@ test("the manifest registers the bundled TextMate grammar for Blood", () => {
   expect(read("syntaxes/LICENSE")).toContain("Copyright (c) 2026 Anomaly");
 });
 
+test("the extension's version matches the Blood release its grammar comes from", () => {
+  const release = /anomalyco\/blood\/tree\/v([\d.]+)\/editors\/textmate/.exec(read("README.md"))?.[1];
+  expect(manifest.version).toBe(release);
+});
+
 test("the bundle the manifest names is what the build writes", () => {
   expect(manifest.main).toBe("./dist/extension.js");
   expect(manifest.scripts.build).toContain("--outfile dist/extension.js");
