@@ -101,6 +101,11 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
         }
     });
     let mut compiler_messages = compiler.as_ref().map_or_else(crossbeam_channel::never, Compiler::receiver);
+    let mut navigation_clock = if compiler.is_some() {
+        crossbeam_channel::tick(std::time::Duration::from_millis(250))
+    } else {
+        crossbeam_channel::never()
+    };
 
     let mut workspace = Workspace::new();
     let colors = Highlights::new();
@@ -123,14 +128,31 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                             connection.sender.send(diagnostics.into())?;
                         }
                     }
+                    Ok(Message::Response(response)) => {
+                        if let Some(response) = compiler.as_mut().and_then(|compiler| compiler.navigation_response(response)) {
+                            connection.sender.send(response.into())?;
+                        }
+                    }
                     Ok(_) => {}
                     Err(_) => {
                         if let Some(mut stopped) = compiler.take() {
                             for notification in stopped.clear_diagnostics() {
                                 connection.sender.send(notification.into())?;
                             }
+                            for response in stopped.remaining_navigation() {
+                                connection.sender.send(response.into())?;
+                            }
                         }
                         compiler_messages = crossbeam_channel::never();
+                        navigation_clock = crossbeam_channel::never();
+                    }
+                }
+                continue;
+            }
+            recv(navigation_clock) -> _ => {
+                if let Some(compiler) = compiler.as_mut() {
+                    for response in compiler.expired_navigation() {
+                        connection.sender.send(response.into())?;
                     }
                 }
                 continue;
@@ -141,7 +163,17 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 if connection.handle_shutdown(&request)? {
                     return Ok(());
                 }
-                let response = handle_request(&workspace, &colors, request);
+                let response = if let Some(compiler) = compiler.as_mut().filter(|_| {
+                    matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD)
+                }) {
+                    let fallback = handle_request(&workspace, &colors, request.clone());
+                    match compiler.navigate(request, fallback) {
+                        Ok(()) => continue,
+                        Err(fallback) => fallback,
+                    }
+                } else {
+                    handle_request(&workspace, &colors, request)
+                };
                 connection.sender.send(Message::Response(response))?;
             }
             Message::Notification(notification) => {

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use lsp_server::{Message, Notification, Request, RequestId};
+use lsp_server::{Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{Notification as _, PublishDiagnostics};
 use lsp_types::{InitializeParams, PublishDiagnosticsParams, Uri};
 use serde_json::{Value, json};
@@ -17,6 +17,13 @@ pub struct Compiler {
     outgoing: Sender<Message>,
     incoming: Receiver<Message>,
     diagnostic_uris: HashSet<Uri>,
+    navigation: HashMap<RequestId, PendingNavigation>,
+    next_request: u64,
+}
+
+struct PendingNavigation {
+    fallback: Response,
+    deadline: Instant,
 }
 
 impl Compiler {
@@ -42,7 +49,10 @@ impl Compiler {
             }
         });
 
-        let compiler = Self { child, outgoing, incoming, diagnostic_uris: HashSet::new() };
+        let compiler = Self {
+            child, outgoing, incoming, diagnostic_uris: HashSet::new(),
+            navigation: HashMap::new(), next_request: 0,
+        };
         // Ask for UTF-16 to match the positions our standalone server sends to the editor.
         let mut initialize = serde_json::to_value(params)?;
         initialize["capabilities"] = json!({ "general": { "positionEncodings": ["utf-16"] } });
@@ -64,6 +74,41 @@ impl Compiler {
     pub fn send(&self, message: impl Into<Message>) -> io::Result<()> {
         self.outgoing.send(message.into())
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Blood language server stopped"))
+    }
+
+    pub fn navigate(&mut self, mut request: Request, fallback: Response) -> Result<(), Response> {
+        self.next_request += 1;
+        let id = RequestId::from(format!("navigation-{}", self.next_request));
+        request.id = id.clone();
+        if self.send(request).is_err() {
+            return Err(fallback);
+        }
+        self.navigation.insert(id, PendingNavigation {
+            fallback,
+            deadline: Instant::now() + Duration::from_secs(2),
+        });
+        Ok(())
+    }
+
+    pub fn navigation_response(&mut self, response: Response) -> Option<Response> {
+        let pending = self.navigation.remove(&response.id)?;
+        let fallback = pending.fallback;
+        match response.response_result {
+            Ok(result) if !result.is_null() && !result.as_array().is_some_and(Vec::is_empty) => {
+                Some(Response::new_ok(fallback.id, result))
+            }
+            _ => Some(fallback),
+        }
+    }
+
+    pub fn expired_navigation(&mut self) -> impl Iterator<Item = Response> + '_ {
+        let now = Instant::now();
+        self.navigation.extract_if(move |_, pending| pending.deadline <= now)
+            .map(|(_, pending)| pending.fallback)
+    }
+
+    pub fn remaining_navigation(&mut self) -> impl Iterator<Item = Response> + '_ {
+        self.navigation.drain().map(|(_, pending)| pending.fallback)
     }
 
     pub fn diagnostics(&mut self, notification: Notification) -> Option<Notification> {
