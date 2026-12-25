@@ -367,9 +367,7 @@ fn handle_notification(workspace: &mut Workspace, notification: Notification) {
             if let Ok(params) = serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(notification.params) {
                 // Unsaved edits are dropped; the file on disk is the source again.
                 if let Some(path) = path_of(&params.text_document.uri) {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        workspace.set(path, text);
-                    }
+                    workspace.close(path);
                 }
             }
         }
@@ -480,6 +478,20 @@ mod tests {
         }))).unwrap();
         let Message::Response(folds) = client.receiver.recv().unwrap() else { panic!("expected a response") };
         assert_eq!(folds.response_result.unwrap(), json!([{ "startLine": 1, "endLine": 3 }]));
+
+        let unsaved = std::env::temp_dir().join(format!("blood-lsp-unsaved-{}.blood", std::process::id()));
+        assert!(!unsaved.exists());
+        let unsaved = uri_of(&unsaved).unwrap();
+        client.sender.send(notify("textDocument/didOpen", json!({ "textDocument": {
+            "uri": unsaved, "languageId": "blood", "version": 1, "text": "fn unsaved_only() {}\n"
+        } }))).unwrap();
+        client.sender.send(request(12, "workspace/symbol", json!({ "query": "unsaved_only" }))).unwrap();
+        let Message::Response(symbols) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        assert_eq!(symbols.response_result.unwrap()[0]["name"], "unsaved_only");
+        client.sender.send(notify("textDocument/didClose", json!({ "textDocument": { "uri": unsaved } }))).unwrap();
+        client.sender.send(request(13, "workspace/symbol", json!({ "query": "unsaved_only" }))).unwrap();
+        let Message::Response(symbols) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        assert_eq!(symbols.response_result.unwrap(), json!([]));
 
         client.sender.send(request(3, "shutdown", json!(null))).unwrap();
         client.receiver.recv().unwrap();

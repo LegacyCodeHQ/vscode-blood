@@ -119,6 +119,13 @@ impl Workspace {
         self.documents.insert(path, Document::parse(text));
     }
 
+    pub fn close(&mut self, path: PathBuf) {
+        match fs::read_to_string(&path) {
+            Ok(text) => self.set(path, text),
+            Err(_) => { self.documents.remove(&path); }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.documents.len()
     }
