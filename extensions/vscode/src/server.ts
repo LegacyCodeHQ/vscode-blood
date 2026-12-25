@@ -12,7 +12,7 @@ import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 
 /** The server release to download. Set by `bun run sync-server-version`. */
-export const SERVER_VERSION = "0.0.3";
+export const SERVER_VERSION = "0.0.22";
 
 const SERVER = "blood-language-server";
 const REPOSITORY = "LegacyCodeHQ/vscode-blood";

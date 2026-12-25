@@ -51,8 +51,9 @@ releases. The VS Code extension downloads it for you.
 
 ## Releases
 
-This is a preview, versioned `0.0.x`. One tag, such as
-`blood-language-server/v0.0.1`, matching the version in `Cargo.toml`, runs
+The crate version tracks the public Blood release used for compatibility testing.
+For Blood `v0.0.22`, the crate version is `0.0.22`. A matching tag such as
+`blood-language-server/v0.0.22` runs
 `.github/workflows/blood-language-server-release.yml`, which tests the server,
 builds it for each platform, and then:
 

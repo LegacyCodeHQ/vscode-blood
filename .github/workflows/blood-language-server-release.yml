@@ -1,6 +1,6 @@
 name: blood-language-server release
 
-# Push a tag such as `blood-language-server/v0.0.1` to release the language server, from the
+# Push a tag such as `blood-language-server/v0.0.22` to release the language server, from the
 # same commit, to:
 # - crates.io: blood-language-server, deployed to the `blood-language-server-crates-io`
 #   environment, for `cargo install blood-language-server`
