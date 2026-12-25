@@ -18,6 +18,8 @@ It indexes every `.blood` file in the workspace and supports:
   across the workspace for top-level names and within scope for locals.
 - Document highlight: the uses of the name under the cursor in the current
   file, with its declaration marked as a write.
+- Document and workspace symbols: browse declarations in the current file or
+  search the workspace by name.
 - Completion of names: locals in scope, then every top-level function, type,
   constant, service and layer in the workspace, with signatures and types.
 - Completion after a `.`: the fields and methods of a local's declared type,

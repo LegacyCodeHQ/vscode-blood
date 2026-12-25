@@ -92,17 +92,17 @@ pub struct Completion {
 /// A top-level declaration. `owner` is set for members: a method's type in `fn Teddy.find`, an
 /// enum for its variants, a service for its operations.
 #[derive(Debug, Clone)]
-struct Declaration {
-    owner: Option<String>,
-    name: String,
-    kind: Kind,
+pub(crate) struct Declaration {
+    pub(crate) owner: Option<String>,
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
     detail: Option<String>,
     /// The namespace it is declared in: the file's `namespace`, or the prefix of a dotted name
     /// such as `regex.ucd` in `fn regex.ucd.gc_mask`.
-    namespace: Option<String>,
+    pub(crate) namespace: Option<String>,
     /// A field's or constant's type, or a function's return type.
     value_type: Option<String>,
-    target: Target,
+    pub(crate) target: Target,
 }
 
 #[derive(Default)]
@@ -374,7 +374,15 @@ impl Workspace {
         vec![]
     }
 
-    fn declarations(&self) -> Vec<Declaration> {
+    pub(crate) fn document_declarations(&self, path: &Path) -> Vec<Declaration> {
+        let mut out = Vec::new();
+        if let Some(document) = self.document(path) {
+            collect_declarations(path, document, &mut out);
+        }
+        out
+    }
+
+    pub(crate) fn declarations(&self) -> Vec<Declaration> {
         let mut out = Vec::new();
         for (path, document) in &self.documents {
             collect_declarations(path, document, &mut out);

@@ -10,13 +10,15 @@ use std::str::FromStr;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Notification as _};
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, GotoDefinition, HoverRequest, References, Request as _, SemanticTokensFullRequest,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, References, Request as _,
+    SemanticTokensFullRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, DocumentHighlight,
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    DocumentSymbolParams, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
 };
 
 use analysis::Workspace;
@@ -61,6 +63,8 @@ pub fn capabilities() -> ServerCapabilities {
         references_provider: Some(OneOf::Left(true)),
         document_highlight_provider: Some(OneOf::Left(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions { trigger_characters: Some(vec![".".to_string()]), ..CompletionOptions::default() }),
         semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
             legend: semantic::legend(),
@@ -159,6 +163,23 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request) 
                 .map(|params| references(workspace, params));
             Response::new_ok(request.id, result)
         }
+        DocumentSymbolRequest::METHOD => {
+            let result = serde_json::from_value::<DocumentSymbolParams>(request.params)
+                .ok()
+                .and_then(|params| path_of(&params.text_document.uri))
+                .map(|path| {
+                    workspace.document_declarations(&path).into_iter()
+                        .filter_map(|item| symbol(workspace, item))
+                        .collect::<Vec<_>>()
+                });
+            Response::new_ok(request.id, result)
+        }
+        WorkspaceSymbolRequest::METHOD => {
+            let result = serde_json::from_value::<WorkspaceSymbolParams>(request.params)
+                .ok()
+                .map(|params| workspace_symbols(workspace, &params.query));
+            Response::new_ok(request.id, result)
+        }
         _ => {
             eprintln!("unsupported request {}", request.method);
             Response::new_err(request.id, lsp_server::ErrorCode::MethodNotFound as i32, format!("unsupported request {}", request.method))
@@ -202,6 +223,48 @@ fn location(workspace: &Workspace, target: &analysis::Target) -> Option<Location
     let (start_line, start_char) = document.position(target.start);
     let (end_line, end_char) = document.position(target.end);
     Some(Location::new(uri_of(&target.path)?, Range::new(Position::new(start_line, start_char), Position::new(end_line, end_char))))
+}
+
+fn workspace_symbols(workspace: &Workspace, query: &str) -> Vec<SymbolInformation> {
+    let query = query.trim().to_lowercase();
+    let matches = |name: &str| name.to_lowercase().contains(&query);
+    let mut symbols: Vec<_> = workspace.declarations().into_iter()
+        .filter_map(|item| symbol(workspace, item))
+        .filter(|item| {
+            matches(&item.name) || item.container_name.as_ref()
+                .is_some_and(|container| matches(&format!("{container}.{}", item.name)))
+        })
+        .collect();
+    symbols.sort_by(|a, b| {
+        (&a.name, a.location.uri.as_str(), a.location.range.start)
+            .cmp(&(&b.name, b.location.uri.as_str(), b.location.range.start))
+    });
+    symbols.truncate(200);
+    symbols
+}
+
+#[allow(deprecated)] // SymbolInformation retains this field for older LSP clients.
+fn symbol(workspace: &Workspace, item: analysis::Declaration) -> Option<SymbolInformation> {
+    let kind = match item.kind {
+        analysis::Kind::Variable => SymbolKind::VARIABLE,
+        analysis::Kind::Function => SymbolKind::FUNCTION,
+        analysis::Kind::Method => SymbolKind::METHOD,
+        analysis::Kind::Struct => SymbolKind::STRUCT,
+        analysis::Kind::Enum => SymbolKind::ENUM,
+        analysis::Kind::EnumMember => SymbolKind::ENUM_MEMBER,
+        analysis::Kind::Constant => SymbolKind::CONSTANT,
+        analysis::Kind::Service => SymbolKind::INTERFACE,
+        analysis::Kind::Layer => SymbolKind::CLASS,
+        analysis::Kind::Field => SymbolKind::FIELD,
+    };
+    Some(SymbolInformation {
+        name: item.name,
+        kind,
+        tags: None,
+        deprecated: None,
+        location: location(workspace, &item.target)?,
+        container_name: item.owner.or(item.namespace),
+    })
 }
 
 fn references(workspace: &Workspace, params: ReferenceParams) -> Vec<Location> {
@@ -327,6 +390,8 @@ mod tests {
         let Message::Response(init) = client.receiver.recv().unwrap() else { panic!("expected a response") };
         let init = init.response_result.unwrap();
         assert_eq!(init["capabilities"]["definitionProvider"], json!(true));
+        assert_eq!(init["capabilities"]["documentSymbolProvider"], json!(true));
+        assert_eq!(init["capabilities"]["workspaceSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["full"], json!(true));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"][0], json!("keyword"));
         client.sender.send(notify("initialized", json!({}))).unwrap();
@@ -382,6 +447,22 @@ mod tests {
         let data = colors.response_result.unwrap()["data"].clone();
         // `namespace` at line 0, column 0, 9 long, type 0 (keyword), no modifiers; then `thorn`.
         assert_eq!(data.as_array().unwrap()[..5], json!([0, 0, 9, 0, 0]).as_array().unwrap()[..]);
+
+        client.sender.send(request(9, "textDocument/documentSymbol", json!({
+            "textDocument": { "uri": native }
+        }))).unwrap();
+        let Message::Response(symbols) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        assert_eq!(symbols.response_result.unwrap(), json!([{
+            "name": "ok", "kind": 12, "containerName": "thorn", "location": { "uri": native,
+            "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 5 } }
+        } }]));
+
+        client.sender.send(request(10, "workspace/symbol", json!({ "query": "  THORN.MA " }))).unwrap();
+        let Message::Response(symbols) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        let symbols = symbols.response_result.unwrap();
+        assert_eq!(symbols.as_array().unwrap().len(), 1);
+        assert_eq!(symbols[0]["name"], "main");
+        assert_eq!(symbols[0]["location"]["uri"], main);
 
         client.sender.send(request(3, "shutdown", json!(null))).unwrap();
         client.receiver.recv().unwrap();
