@@ -103,7 +103,7 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
         shell: bash
         run: |
-          notes="A preview of the Blood language server. Blood's compiler is not public yet, so the server works from the Tree-sitter grammar alone.
+          notes="The standalone Blood language server for VS Code and other LSP clients. It provides completion, references, semantic highlighting, symbols, and folding. When the Blood compiler is installed, it also uses \`blood lsp\` for diagnostics and navigation.
 
           - Binaries: the archives below, for macOS, Linux and Windows
           - crates.io: [blood-language-server $VERSION](https://crates.io/crates/blood-language-server/$VERSION), \`cargo install blood-language-server\`"

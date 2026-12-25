@@ -1,8 +1,10 @@
 # Blood Language Server
 
-> **Critical fixes only.** Blood's compiler now has its own language server,
-> `blood lsp`. This one remains the default in our VS Code extension because it
-> also provides completion, find references and semantic colors.
+The VS Code extension uses this server by default for completion, references,
+document highlights, and semantic colors. It can use the official `blood lsp`
+directly as an alternative. We compare both servers against current Blood
+releases and maintain the standalone server while those editing features
+remain gaps in the official server.
 
 A language server for [Blood](https://github.com/anomalyco/blood), built on the
 Tree-sitter grammar in [`tree-sitter-blood/`](../tree-sitter-blood).
@@ -61,8 +63,11 @@ builds it for each platform, and then:
   (`.zip` on Windows)
 
 The VS Code extension downloads the release matching its pinned server version.
-After releasing, run `bun run sync-server-version` in `extensions/vscode`, and
-release the extension.
+Keep the crate version and the extension's pinned server version in sync when
+preparing a release. Run `bun run sync-server-version` in `extensions/vscode`
+after bumping the crate version. Wait for the crate and the GitHub binaries
+to be available, then verify the extension downloads the new binary before
+releasing the extension.
 
 ## Development
 

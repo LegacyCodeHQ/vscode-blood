@@ -12,11 +12,12 @@ or [Open VSX](https://open-vsx.org/extension/legacycodehq/blood).
 This repository maintains the VS Code extension, in
 [`extensions/vscode/`](extensions/vscode).
 
-Two older projects remain because the extension still depends on them:
+The repository also contains two projects the extension uses:
 
-- [`blood-language-server/`](blood-language-server): the language server the
-  extension runs by default. It gets critical fixes only. The extension can use
-  the compiler's built-in `blood lsp` instead.
+- [`blood-language-server/`](blood-language-server): the maintained language server
+  the extension runs by default. It provides completion, references, and semantic
+  highlighting, and uses the Blood compiler for diagnostics and navigation when
+  available. The extension can also run the compiler's built-in `blood lsp` directly.
 - [`tree-sitter-blood/`](tree-sitter-blood): the grammar that server is built
   on. It is no longer maintained. Use
   [Anomaly's Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood)
