@@ -21,6 +21,7 @@ checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 name = "blood-language-server"
 version = "0.0.2"
 dependencies = [
+ "crossbeam-channel",
  "lsp-server",
  "lsp-types",
  "serde_json",

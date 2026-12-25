@@ -21,6 +21,10 @@ It indexes every `.blood` file in the workspace and supports:
 - Document and workspace symbols: browse declarations in the current file or
   search the workspace by name.
 - Folding: collapse multiline delimiter pairs and groups of line comments.
+- Compiler diagnostics: when `blood` is on PATH, run `blood lsp` alongside
+  the standalone server to report compiler errors as you edit. Set
+  `BLOOD_COMPILER` to use a specific Blood executable, or set it to an empty
+  string to disable compiler diagnostics.
 - Completion of names: locals in scope, then every top-level function, type,
   constant, service and layer in the workspace, with signatures and types.
 - Completion after a `.`: the fields and methods of a local's declared type,

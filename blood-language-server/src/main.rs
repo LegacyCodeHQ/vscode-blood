@@ -1,15 +1,17 @@
 //! A language server for Blood, built on the Tree-sitter grammar.
 
 mod analysis;
+mod compiler;
 mod folding;
 mod semantic;
 
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use lsp_server::{Connection, Message, Notification, Request, Response};
-use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Notification as _};
+use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
     Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, References, Request as _,
     SemanticTokensFullRequest, WorkspaceSymbolRequest,
@@ -20,9 +22,11 @@ use lsp_types::{
     SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
     DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
+    SaveOptions, TextDocumentSyncOptions,
 };
 
 use analysis::Workspace;
+use compiler::Compiler;
 use semantic::Highlights;
 
 const HELP: &str = "\
@@ -52,14 +56,20 @@ fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
         _ => {}
     }
     let (connection, io_threads) = Connection::stdio();
-    serve(connection)?;
+    let executable = std::env::var_os("BLOOD_COMPILER").unwrap_or_else(|| OsString::from("blood"));
+    serve(connection, (!executable.is_empty()).then_some(executable.as_os_str()))?;
     io_threads.join()?;
     Ok(())
 }
 
 pub fn capabilities() -> ServerCapabilities {
     ServerCapabilities {
-        text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
+        text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
+            open_close: Some(true),
+            change: Some(TextDocumentSyncKind::FULL),
+            save: Some(SaveOptions::default().into()),
+            ..TextDocumentSyncOptions::default()
+        })),
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
         document_highlight_provider: Some(OneOf::Left(true)),
@@ -78,9 +88,19 @@ pub fn capabilities() -> ServerCapabilities {
 }
 
 /// Runs the server on `connection` until the client asks it to shut down.
-pub fn serve(connection: Connection) -> Result<(), Box<dyn Error + Sync + Send>> {
+fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<dyn Error + Sync + Send>> {
     let capabilities = serde_json::to_value(capabilities())?;
     let params: InitializeParams = serde_json::from_value(connection.initialize(capabilities)?)?;
+    let mut compiler = executable.and_then(|executable| match Compiler::start(executable, &params) {
+        Ok(compiler) => Some(compiler),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("compiler diagnostics unavailable: {error}");
+            }
+            None
+        }
+    });
+    let mut compiler_messages = compiler.as_ref().map_or_else(crossbeam_channel::never, Compiler::receiver);
 
     let mut workspace = Workspace::new();
     let colors = Highlights::new();
@@ -90,7 +110,32 @@ pub fn serve(connection: Connection) -> Result<(), Box<dyn Error + Sync + Send>>
         eprintln!("indexed {} ({} files)", root.display(), workspace.len());
     }
 
-    for message in &connection.receiver {
+    loop {
+        let message = crossbeam_channel::select! {
+            recv(connection.receiver) -> message => match message {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+            recv(compiler_messages) -> message => {
+                match message {
+                    Ok(Message::Notification(notification)) => {
+                        if let Some(diagnostics) = compiler.as_mut().and_then(|compiler| compiler.diagnostics(notification)) {
+                            connection.sender.send(diagnostics.into())?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        if let Some(mut stopped) = compiler.take() {
+                            for notification in stopped.clear_diagnostics() {
+                                connection.sender.send(notification.into())?;
+                            }
+                        }
+                        compiler_messages = crossbeam_channel::never();
+                    }
+                }
+                continue;
+            }
+        };
         match message {
             Message::Request(request) => {
                 if connection.handle_shutdown(&request)? {
@@ -99,7 +144,17 @@ pub fn serve(connection: Connection) -> Result<(), Box<dyn Error + Sync + Send>>
                 let response = handle_request(&workspace, &colors, request);
                 connection.sender.send(Message::Response(response))?;
             }
-            Message::Notification(notification) => handle_notification(&mut workspace, notification),
+            Message::Notification(notification) => {
+                if matches!(notification.method.as_str(),
+                    DidOpenTextDocument::METHOD | DidChangeTextDocument::METHOD |
+                    DidSaveTextDocument::METHOD | DidCloseTextDocument::METHOD)
+                {
+                    if let Some(compiler) = &compiler {
+                        let _ = compiler.send(notification.clone());
+                    }
+                }
+                handle_notification(&mut workspace, notification);
+            }
             Message::Response(_) => {}
         }
     }
@@ -392,7 +447,7 @@ mod tests {
     #[test]
     fn answers_definition_requests_over_the_protocol() {
         let (server, client) = Connection::memory();
-        let thread = std::thread::spawn(move || serve(server).unwrap());
+        let thread = std::thread::spawn(move || serve(server, None).unwrap());
 
         client.sender.send(request(1, "initialize", json!({ "capabilities": {} }))).unwrap();
         let Message::Response(init) = client.receiver.recv().unwrap() else { panic!("expected a response") };
