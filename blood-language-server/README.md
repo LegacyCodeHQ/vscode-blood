@@ -20,6 +20,7 @@ It indexes every `.blood` file in the workspace and supports:
   file, with its declaration marked as a write.
 - Document and workspace symbols: browse declarations in the current file or
   search the workspace by name.
+- Folding: collapse multiline delimiter pairs and groups of line comments.
 - Completion of names: locals in scope, then every top-level function, type,
   constant, service and layer in the workspace, with signatures and types.
 - Completion after a `.`: the fields and methods of a local's declared type,

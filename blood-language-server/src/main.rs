@@ -1,6 +1,7 @@
 //! A language server for Blood, built on the Tree-sitter grammar.
 
 mod analysis;
+mod folding;
 mod semantic;
 
 use std::error::Error;
@@ -10,7 +11,7 @@ use std::str::FromStr;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Notification as _};
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, References, Request as _,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, References, Request as _,
     SemanticTokensFullRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
@@ -18,7 +19,7 @@ use lsp_types::{
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
-    DocumentSymbolParams, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
+    DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
 };
 
 use analysis::Workspace;
@@ -65,6 +66,7 @@ pub fn capabilities() -> ServerCapabilities {
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
+        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         completion_provider: Some(CompletionOptions { trigger_characters: Some(vec![".".to_string()]), ..CompletionOptions::default() }),
         semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
             legend: semantic::legend(),
@@ -178,6 +180,14 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request) 
             let result = serde_json::from_value::<WorkspaceSymbolParams>(request.params)
                 .ok()
                 .map(|params| workspace_symbols(workspace, &params.query));
+            Response::new_ok(request.id, result)
+        }
+        FoldingRangeRequest::METHOD => {
+            let result = serde_json::from_value::<FoldingRangeParams>(request.params)
+                .ok()
+                .and_then(|params| path_of(&params.text_document.uri))
+                .and_then(|path| workspace.document(&path))
+                .map(folding::ranges);
             Response::new_ok(request.id, result)
         }
         _ => {
@@ -392,6 +402,7 @@ mod tests {
         assert_eq!(init["capabilities"]["definitionProvider"], json!(true));
         assert_eq!(init["capabilities"]["documentSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["workspaceSymbolProvider"], json!(true));
+        assert_eq!(init["capabilities"]["foldingRangeProvider"], json!(true));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["full"], json!(true));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"][0], json!("keyword"));
         client.sender.send(notify("initialized", json!({}))).unwrap();
@@ -463,6 +474,12 @@ mod tests {
         assert_eq!(symbols.as_array().unwrap().len(), 1);
         assert_eq!(symbols[0]["name"], "main");
         assert_eq!(symbols[0]["location"]["uri"], main);
+
+        client.sender.send(request(11, "textDocument/foldingRange", json!({
+            "textDocument": { "uri": main }
+        }))).unwrap();
+        let Message::Response(folds) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        assert_eq!(folds.response_result.unwrap(), json!([{ "startLine": 1, "endLine": 3 }]));
 
         client.sender.send(request(3, "shutdown", json!(null))).unwrap();
         client.receiver.recv().unwrap();
