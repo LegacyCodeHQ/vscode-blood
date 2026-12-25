@@ -1,7 +1,7 @@
 [package]
 name = "blood-language-server"
 description = "Language server for Blood"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/LegacyCodeHQ/vscode-blood"
