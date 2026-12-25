@@ -4,24 +4,28 @@ Language support for [Blood](https://blood-lang.org/) in VS Code.
 
 For `.blood` files, the extension provides:
 
-- go-to-definition, find references, highlighting a symbol's uses, hover and
-  completion, through `blood-language-server`
+- go-to-definition, find references, highlighting a symbol's uses, hover,
+  completion, symbols, and folding through `blood-language-server`
 - syntax highlighting, bracket matching, comment toggling and a file icon
 
 Basic syntax highlighting is available with either server or with no server
 running. The extension bundles Anomaly's
-[TextMate grammar from Blood v0.0.20](https://github.com/anomalyco/blood/tree/v0.0.20/editors/textmate)
+[TextMate grammar from Blood v0.0.22](https://github.com/anomalyco/blood/tree/v0.0.22/editors/textmate)
 under its [MIT license](syntaxes/LICENSE). When updating it, copy the upstream
 grammar and associated license together and update the version linked here.
 
 ## Language server
 
-To try the compiler's built-in server, install Blood, set
-`blood.server.backend` to `compiler`, and reload the VS Code window. The
-extension launches `blood lsp` using Blood on PATH or the executable you set
-in `blood.server.path`. Blood v0.0.20 provides diagnostics, hover,
-go-to-definition, symbols, and folding. The standalone server also provides
-completion, references, document highlights, and semantic tokens.
+The default standalone server uses `blood lsp` for compiler diagnostics,
+hover, and go-to-definition when Blood is installed on PATH. It falls back to
+its own index for navigation and continues to provide completion, references,
+document highlights, and semantic tokens. Set `BLOOD_COMPILER` in the VS Code
+process environment to choose the Blood executable, or set it to an empty
+string to disable compiler integration.
+
+To run only the compiler's built-in server, set `blood.server.backend` to
+`compiler` and reload the VS Code window. The extension launches `blood lsp`
+using Blood on PATH or the executable you set in `blood.server.path`.
 
 By default the extension starts `blood-language-server` from the `blood.server.path`
 setting, else from your PATH. Otherwise it downloads the server for your
@@ -45,7 +49,7 @@ VS Code's Extensions view: **…** → **Install from VSIX…**.
 ## Releases
 
 The extension's version matches the Blood release it bundles the grammar from
-and is tested with. Pushing a tag such as `vscode/v0.0.20`, matching the version in
+and is tested with. Pushing a tag such as `vscode/v0.0.22`, matching the version in
 `package.json`, runs `.github/workflows/vscode-release.yml`. It tests and
 packages the extension, publishes the package to the VS Code Marketplace as the
 `vscode-marketplace` deployment, through the publisher's Trusted Publishing

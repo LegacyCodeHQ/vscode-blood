@@ -7,7 +7,7 @@
     },
     "extensions/vscode": {
       "name": "blood",
-      "version": "0.0.20",
+      "version": "0.0.22",
       "dependencies": {
         "vscode-languageclient": "^12.0.0",
       },
