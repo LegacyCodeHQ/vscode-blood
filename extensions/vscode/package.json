@@ -49,9 +49,17 @@
         "path": "./syntaxes/blood.tmLanguage.json"
       }
     ],
+    "commands": [
+      { "command": "blood.lintFile", "title": "Blood: Lint Current File", "enablement": "editorLangId == blood" }
+    ],
     "configuration": {
       "title": "Blood",
       "properties": {
+        "blood.lint.onSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run Blood lint on saved Blood files."
+        },
         "blood.compiler.path": {
           "type": "string",
           "default": "",

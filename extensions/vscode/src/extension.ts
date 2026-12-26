@@ -2,6 +2,7 @@ import { ProgressLocation, window, workspace, type ExtensionContext } from "vsco
 import { LanguageClient, type LanguageClientOptions, type ServerOptions } from "vscode-languageclient/node";
 import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
+import { registerLint } from "./lint";
 import { registerTesting } from "./testing";
 
 let client: LanguageClient | undefined;
@@ -23,7 +24,7 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 }
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  context.subscriptions.push(registerTesting());
+  context.subscriptions.push(registerTesting(), registerLint());
   const settings = workspace.getConfiguration("blood");
   const configured = settings.get<string>("server.path");
   let serverOptions: ServerOptions;

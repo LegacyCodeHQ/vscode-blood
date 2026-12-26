@@ -46,6 +46,12 @@ compiler on saved sources. Select **Replay Blood failure** to rerun a failed
 case when Blood returned a replay token. Set `blood.compiler.path` if Blood
 is installed somewhere outside PATH.
 
+## Lint and quick fixes
+
+Run **Blood: Lint Current File** to see lint findings in Problems, or enable
+`blood.lint.onSave`. Use the editor's Quick Fix menu to remove redundant
+clones or replace retired `.copy()` calls.
+
 ## Development
 
 ```sh
