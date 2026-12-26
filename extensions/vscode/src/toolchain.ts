@@ -28,6 +28,19 @@ export async function bloodProject(resource: Uri): Promise<Uri | undefined> {
     .sort((a, b) => b.path.length - a.path.length)[0];
 }
 
+export async function saveBloodProject(root: Uri): Promise<boolean> {
+  const saved = await Promise.all(workspace.textDocuments
+    .filter(document => document.isDirty && document.languageId === "blood"
+      && document.uri.scheme === "file" && document.uri.path.startsWith(root.path + "/"))
+    .map(async document => {
+      if (await document.save() || !document.isDirty) return true;
+      // A dirty buffer can already match the file on disk.
+      const bytes = await workspace.fs.readFile(document.uri).then(value => value, () => undefined);
+      return bytes !== undefined && Buffer.from(bytes).toString() === document.getText();
+    }));
+  return saved.every(Boolean);
+}
+
 export function runBlood(executable: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(executable, args, { cwd, signal, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {

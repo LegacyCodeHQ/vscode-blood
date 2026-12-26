@@ -1,6 +1,6 @@
 import { basename, isAbsolute } from "node:path";
 import { CancellationToken, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfileKind, TestRunRequest, Uri, tests, window, workspace } from "vscode";
-import { bloodExecutable, projectRoots, runBlood } from "./toolchain";
+import { bloodExecutable, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 
 interface TestEntry {
   name: string;
@@ -129,10 +129,6 @@ export function registerTesting(): Disposable {
       if (!cases.size && !request.include) await discover();
       const selected = selectedCases(request, cases.values());
       if (!selected.length) return;
-      if (!await workspace.saveAll()) {
-        for (const test of selected) run.errored(test.item, new TestMessage("Save Blood sources before running tests."));
-        return;
-      }
       const groups = new Map<string, Case[]>();
       for (const test of selected) {
         run.enqueued(test.item);
@@ -150,6 +146,10 @@ export function registerTesting(): Disposable {
         const compiler = bloodExecutable(root);
         if (!compiler) {
           for (const test of group) run.errored(test.item, new TestMessage("Blood compiler not found."));
+          continue;
+        }
+        if (!await saveBloodProject(root)) {
+          for (const test of group) run.errored(test.item, new TestMessage("Save Blood sources before running tests."));
           continue;
         }
         for (const test of group) run.started(test.item);
