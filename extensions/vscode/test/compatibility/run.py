@@ -1,0 +1,193 @@
+"""Run the packaged Blood extension against an extracted upstream compiler."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+HERE = Path(__file__).resolve().parent
+EDITING_METHODS = {
+    "completion": "completionProvider",
+    "references": "referencesProvider",
+    "documentHighlight": "documentHighlightProvider",
+    "semanticTokens/full": "semanticTokensProvider",
+}
+
+
+class LanguageServer:
+    def __init__(self, process):
+        self.process = process
+        self.incoming = Queue()
+        self.next_id = 0
+        Thread(target=self.read_messages, daemon=True).start()
+
+    def read_messages(self):
+        try:
+            stream = self.process.stdout
+            while header := stream.readline():
+                headers = {}
+                while header.strip():
+                    name, value = header.decode("ascii").split(":", 1)
+                    headers[name.lower()] = value.strip()
+                    header = stream.readline()
+                size = int(headers["content-length"])
+                self.incoming.put(json.loads(stream.read(size)))
+        except Exception as error:
+            self.incoming.put(error)
+        finally:
+            self.incoming.put(EOFError("LSP server closed stdout"))
+
+    def send(self, method, params=None, request_id=None):
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        if request_id is not None:
+            message["id"] = request_id
+        body = json.dumps(message).encode("utf-8")
+        self.process.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        self.process.stdin.flush()
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        self.send(method, params, self.next_id)
+        while True:
+            reply = self.incoming.get(timeout=20)
+            if isinstance(reply, Exception):
+                raise reply
+            if reply.get("id") == self.next_id:
+                return reply
+
+
+def copy_project(root, label):
+    return shutil.copytree(HERE / "project", root / label)
+
+
+def probe_server(command, project, environment, standalone):
+    with subprocess.Popen(
+        command, cwd=project, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as process:
+        try:
+            server = LanguageServer(process)
+            root_uri = project.as_uri()
+            initialized = server.request("initialize", {
+                "rootUri": root_uri,
+                "workspaceFolders": [{"uri": root_uri, "name": "compat"}],
+                "capabilities": {"general": {"positionEncodings": ["utf-16"]}},
+            })
+            capabilities = initialized["result"]["capabilities"]
+            server.send("initialized", {})
+            main = project / "main.blood"
+            uri = main.as_uri()
+            source = main.read_text()
+            server.send("textDocument/didOpen", {
+                "textDocument": {"uri": uri, "languageId": "blood", "version": 1, "text": source},
+            })
+            call_line = next(i for i, line in enumerate(source.splitlines()) if "answer()" in line)
+            call_column = source.splitlines()[call_line].index("answer()") + 2
+            support = {}
+            for method, capability in EDITING_METHODS.items():
+                params = {"textDocument": {"uri": uri}}
+                if method != "semanticTokens/full":
+                    params["position"] = {"line": call_line, "character": call_column}
+                if method == "references":
+                    params["context"] = {"includeDeclaration": True}
+                reply = server.request(f"textDocument/{method}", params)
+                advertised = bool(capabilities.get(capability))
+                if "error" in reply:
+                    if standalone or advertised or reply["error"]["code"] != -32601:
+                        raise AssertionError(f"{method}: {reply['error']}")
+                    support[method] = "Unavailable"
+                    continue
+                result = reply["result"]
+                if isinstance(result, dict):
+                    result = result.get("items", result.get("data"))
+                if standalone and (not advertised or not result):
+                    raise AssertionError(f"{method}: expected an advertised capability and results")
+                support[method] = "Supported" if advertised else "Responds without advertising"
+            server.request("shutdown")
+            server.send("exit")
+            if process.wait(timeout=10):
+                raise RuntimeError(f"Language server exited with code {process.returncode}")
+            return support
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def test_editor(args, root, extension, mode, environment):
+    project = copy_project(root, f"editor-{mode}")
+    settings = project / ".vscode"
+    settings.mkdir()
+    (settings / "settings.json").write_text(json.dumps({
+        "blood.server.backend": mode,
+        "blood.server.path": str(args.blood if mode == "compiler" else args.server),
+        "files.autoSave": "off",
+    }))
+    result = root / f"{mode}-editor-result.txt"
+    completed = subprocess.run([
+        args.code,
+        str(project),
+        f"--user-data-dir={root / f'profile-{mode}'}",
+        f"--extensions-dir={root / f'extensions-{mode}'}",
+        f"--extensionDevelopmentPath={extension}",
+        f"--extensionTestsPath={HERE / 'editor.cjs'}",
+        "--disable-workspace-trust",
+        "--skip-welcome",
+        "--skip-release-notes",
+    ], env={**environment, "BLOOD_COMPAT_EDITOR_RESULT": str(result)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    if completed.returncode or not result.is_file():
+        print(completed.stdout, flush=True)
+        raise AssertionError(f"VS Code {mode} smoke test failed (exit code {completed.returncode})")
+    return result.read_text().strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("blood", "server", "code", "vsix"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    args = parser.parse_args()
+    for name in ("blood", "server", "code", "vsix"):
+        setattr(args, name, getattr(args, name).resolve(strict=True))
+
+    with TemporaryDirectory(prefix="blood-compat-") as temp:
+        root = Path(temp)
+        environment = {
+            **os.environ,
+            "BLOOD_CACHE_DIR": str(root / "cache"),
+            "BLOOD_COMPILER": str(args.blood),
+            "BLOOD_TOOLCHAIN": "local",
+        }
+        version = subprocess.check_output([args.blood, "--version"], env=environment, text=True).strip()
+        print(version, flush=True)
+        project = copy_project(root, "protocol")
+        subprocess.run([args.blood, "check"], cwd=project, env=environment, check=True, timeout=60)
+        upstream = probe_server([args.blood, "lsp"], project, environment, standalone=False)
+        standalone = probe_server([args.server], project, environment, standalone=True)
+
+        table = [
+            "| LSP request | Anomaly | Standalone |",
+            "| --- | --- | --- |",
+            *(f"| {method} | {upstream[method]} | {standalone[method]} |" for method in EDITING_METHODS),
+        ]
+        print("\n".join(table), flush=True)
+
+        unpacked = root / "vsix"
+        shutil.unpack_archive(args.vsix, unpacked, format="zip")
+        editor_results = []
+        for mode in ("compiler", "standalone"):
+            result = test_editor(args, root, unpacked / "extension", mode, environment)
+            print(result, flush=True)
+            editor_results.append(f"- {result}")
+        if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with Path(summary_path).open("a") as summary:
+                summary.write("\n".join([f"## {version}", "", *table, "", *editor_results, ""]))
+
+
+if __name__ == "__main__":
+    main()

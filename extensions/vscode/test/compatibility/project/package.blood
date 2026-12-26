@@ -1,0 +1,5 @@
+Package {
+    name: "compat"
+    version: "0.1.0"
+    entry: "compat.main"
+}

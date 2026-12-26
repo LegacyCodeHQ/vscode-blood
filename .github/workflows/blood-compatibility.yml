@@ -1,0 +1,67 @@
+name: Blood compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      blood-version:
+        description: Blood release to test (without the v prefix)
+        type: string
+        required: true
+        default: '0.0.23'
+  workflow_call:
+    inputs:
+      blood-version:
+        type: string
+        required: true
+      vsix-artifact:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-node-bun
+        if: inputs.vsix-artifact == ''
+      - if: inputs.vsix-artifact == ''
+        run: bun run package
+        working-directory: extensions/vscode
+      - uses: actions/download-artifact@v4
+        if: inputs.vsix-artifact != ''
+        with:
+          name: ${{ inputs.vsix-artifact }}
+          path: extensions/vscode/build
+      - name: Download official Blood and VS Code releases
+        env:
+          BLOOD_VERSION: ${{ inputs.blood-version }}
+        shell: bash
+        run: |
+          [[ "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Expected a Blood release version such as 0.0.23."
+            exit 1
+          }
+          cd "$RUNNER_TEMP"
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl --fail --silent --show-error --location --retry 2 "$base/$archive" -o "$archive"
+          curl --fail --silent --show-error --location --retry 2 "$base/SHA256SUMS.txt" -o blood-sha256.txt
+          awk -v archive="$archive" '$2 == archive { print; found = 1 } END { if (!found) exit 1 }' \
+            blood-sha256.txt | shasum -a 256 -c
+          mkdir blood-compiler
+          tar -xzf "$archive" -C blood-compiler
+          curl --fail --silent --show-error --location --retry 2 \
+            https://update.code.visualstudio.com/latest/darwin-arm64/stable -o vscode.zip
+          ditto -x -k vscode.zip vscode
+      - run: cargo build --locked -p blood-language-server
+      - name: Run compatibility checks
+        run: |
+          python3 extensions/vscode/test/compatibility/run.py \
+            --blood "$RUNNER_TEMP/blood-compiler/blood" \
+            --server target/debug/blood-language-server \
+            --code "$RUNNER_TEMP/vscode/Visual Studio Code.app/Contents/MacOS/Code" \
+            --vsix extensions/vscode/build/blood-*.vsix

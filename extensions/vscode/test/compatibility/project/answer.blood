@@ -1,0 +1,6 @@
+namespace compat
+
+/// Returns the answer for the compatibility test.
+fn answer() -> i32 {
+    42
+}

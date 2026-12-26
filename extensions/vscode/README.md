@@ -55,3 +55,28 @@ packages the extension, publishes the package to the VS Code Marketplace as the
 `vscode-marketplace` deployment, through the publisher's Trusted Publishing
 policy `blood-vscode-release`, and to Open VSX as the `open-vsx` deployment, through
 its trusted publisher. It then attaches the package to a GitHub release.
+
+### Blood compatibility check
+
+Run [Blood compatibility](../../.github/workflows/blood-compatibility.yml) from
+the repository's Actions tab and enter a published Blood version such as
+`0.0.23`. The extension release workflow also runs this check on the packaged
+VSIX before publishing. It tests both backends on macOS arm64 for cross-file
+definition, hover, and live compiler diagnostics, and reports which server
+handles completion, references, document highlights, and semantic tokens.
+If upstream adds one of these features, the report records it and the check
+continues.
+
+To run the same check locally, build the server and VSIX, then pass the paths
+to those artifacts, an extracted Blood release, and the VS Code executable
+inside the app bundle. The test creates temporary workspaces and editor profiles.
+
+```sh
+cargo build --locked -p blood-language-server
+bun run --cwd extensions/vscode package
+python3 extensions/vscode/test/compatibility/run.py \
+  --blood /path/to/extracted/blood \
+  --server target/debug/blood-language-server \
+  --code "/Applications/Visual Studio Code.app/Contents/MacOS/Code" \
+  --vsix extensions/vscode/build/blood-0.0.23.vsix
+```

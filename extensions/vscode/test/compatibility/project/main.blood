@@ -1,0 +1,8 @@
+namespace compat
+
+fn compute() -> i32 {
+    let value = answer()
+    value
+}
+
+fn main() {}

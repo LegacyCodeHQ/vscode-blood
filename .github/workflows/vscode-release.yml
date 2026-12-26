@@ -41,9 +41,16 @@ jobs:
           name: vsix
           path: extensions/vscode/build/blood-${{ steps.version.outputs.version }}.vsix
 
-  # Every store gets the same package the verify job tested.
-  publish-marketplace:
+  compatibility:
     needs: verify
+    uses: ./.github/workflows/blood-compatibility.yml
+    with:
+      blood-version: ${{ needs.verify.outputs.version }}
+      vsix-artifact: vsix
+
+  # Every store gets the same package the verification and compatibility jobs tested.
+  publish-marketplace:
+    needs: [verify, compatibility]
     runs-on: ubuntu-latest
     environment:
       name: vscode-marketplace
@@ -61,7 +68,7 @@ jobs:
       - run: npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath "blood-${{ needs.verify.outputs.version }}.vsix"
 
   publish-open-vsx:
-    needs: verify
+    needs: [verify, compatibility]
     runs-on: ubuntu-latest
     environment:
       name: open-vsx
