@@ -2,6 +2,7 @@ import { ProgressLocation, commands, window, workspace, type ExtensionContext } 
 import { LanguageClient, type LanguageClientOptions, type ServerOptions } from "vscode-languageclient/node";
 import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
+import { registerDebugging } from "./debug";
 import { registerLint } from "./lint";
 import { registerTesting } from "./testing";
 import { bloodProject } from "./toolchain";
@@ -25,7 +26,7 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 }
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  context.subscriptions.push(registerTesting(), registerLint(),
+  context.subscriptions.push(registerTesting(), registerLint(), registerDebugging(),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
       const root = active && await bloodProject(active.uri);

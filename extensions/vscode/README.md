@@ -59,6 +59,14 @@ With the standalone server, use **Rename Symbol** (F2) on a uniquely
 resolved local binding, parameter, or top-level function. The server refuses
 ambiguous references, conflicting names, and edits outside the workspace folder.
 
+## Debugging
+
+On macOS or Linux, install `lldb-dap` and open a runnable Blood package. Set a
+line breakpoint in the gutter of a `.blood` file, then choose **Debug Blood program** in Run and
+Debug. The extension builds with `blood build --dev --symbols` and launches the
+program in LLDB. Set `blood.debug.adapterPath` if the adapter is outside PATH
+and Xcode's toolchain.
+
 ## Development
 
 ```sh
