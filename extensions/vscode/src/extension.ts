@@ -5,6 +5,7 @@ import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, 
 import { registerDebugging } from "./debug";
 import { registerLint } from "./lint";
 import { registerTesting } from "./testing";
+import { registerTasks } from "./tasks";
 import { bloodProject } from "./toolchain";
 
 let client: LanguageClient | undefined;
@@ -26,7 +27,7 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 }
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  context.subscriptions.push(registerTesting(), registerLint(), registerDebugging(),
+  context.subscriptions.push(registerTesting(), registerLint(), registerDebugging(), registerTasks(),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
       const root = active && await bloodProject(active.uri);

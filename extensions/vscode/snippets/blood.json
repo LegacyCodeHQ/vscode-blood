@@ -1,0 +1,34 @@
+{
+  "Namespace": {
+    "prefix": "namespace",
+    "body": ["namespace ${1:app}", "", "$0"]
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": ["fn ${1:name}(${2}) -> ${3:Type} {", "\t$0", "}"]
+  },
+  "Main function": {
+    "prefix": "main",
+    "body": ["pub fn main() {", "\t$0", "}"]
+  },
+  "Test": {
+    "prefix": "test",
+    "body": ["test \"${1:describes the behavior}\" {", "\tassert ${2:condition}", "\t$0", "}"]
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": ["struct ${1:Name} {", "\t${2:field}: ${3:Type},", "}", "$0"]
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": ["enum ${1:Name} {", "\t${2:Variant},", "}", "$0"]
+  },
+  "Match expression": {
+    "prefix": "match",
+    "body": ["match ${1:value} {", "\t.${2:Variant} => ${3:result},", "\t_ => $0,", "}"]
+  },
+  "Service": {
+    "prefix": "service",
+    "body": ["service ${1:Name} {", "\tfn ${2:operation}() -> ${3:Type}", "}", "$0"]
+  }
+}

@@ -67,6 +67,15 @@ Debug. The extension builds with `blood build --dev --symbols` and launches the
 program in LLDB. Set `blood.debug.adapterPath` if the adapter is outside PATH
 and Xcode's toolchain.
 
+## Tasks and snippets
+
+Use **Tasks: Run Task** for Blood check, build, run, test, and lint tasks
+discovered from workspace packages. **Blood: Run Project** saves open files
+and starts the active project's entry point in a terminal.
+
+Blood snippets are available from **Insert Snippet** or completion for
+namespaces, functions, tests, types, services, and match expressions.
+
 ## Development
 
 ```sh

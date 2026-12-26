@@ -49,6 +49,17 @@
         "path": "./syntaxes/blood.tmLanguage.json"
       }
     ],
+    "snippets": [{ "language": "blood", "path": "./snippets/blood.json" }],
+    "taskDefinitions": [
+      {
+        "type": "blood",
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["check", "build", "run", "test", "lint"] },
+          "project": { "type": "string", "description": "Blood project folder relative to this workspace folder." }
+        }
+      }
+    ],
     "breakpoints": [{ "language": "blood" }],
     "debuggers": [
       {
@@ -72,7 +83,8 @@
     ],
     "commands": [
       { "command": "blood.lintFile", "title": "Blood: Lint Current File", "enablement": "editorLangId == blood" },
-      { "command": "blood.saveProject", "title": "Blood: Save Project", "enablement": "editorLangId == blood" }
+      { "command": "blood.saveProject", "title": "Blood: Save Project", "enablement": "editorLangId == blood" },
+      { "command": "blood.runProject", "title": "Blood: Run Project", "enablement": "editorLangId == blood" }
     ],
     "configuration": {
       "title": "Blood",
