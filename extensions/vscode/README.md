@@ -52,6 +52,13 @@ Run **Blood: Lint Current File** to see lint findings in Problems, or enable
 `blood.lint.onSave`. Use the editor's Quick Fix menu to remove redundant
 clones or replace retired `.copy()` calls.
 
+## Save and rename
+
+**Blood: Save Project** saves edited Blood files in the active project.
+With the standalone server, use **Rename Symbol** (F2) on a uniquely
+resolved local binding, parameter, or top-level function. The server refuses
+ambiguous references, conflicting names, and edits outside the workspace folder.
+
 ## Development
 
 ```sh

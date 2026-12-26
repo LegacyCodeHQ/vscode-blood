@@ -1,9 +1,10 @@
-import { ProgressLocation, window, workspace, type ExtensionContext } from "vscode";
+import { ProgressLocation, commands, window, workspace, type ExtensionContext } from "vscode";
 import { LanguageClient, type LanguageClientOptions, type ServerOptions } from "vscode-languageclient/node";
 import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
 import { registerLint } from "./lint";
 import { registerTesting } from "./testing";
+import { bloodProject } from "./toolchain";
 
 let client: LanguageClient | undefined;
 
@@ -24,7 +25,16 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 }
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  context.subscriptions.push(registerTesting(), registerLint());
+  context.subscriptions.push(registerTesting(), registerLint(),
+    commands.registerCommand("blood.saveProject", async () => {
+      const active = window.activeTextEditor?.document;
+      const root = active && await bloodProject(active.uri);
+      if (!root) return;
+      const results = await Promise.all(workspace.textDocuments.filter(document => document.isDirty &&
+        document.languageId === "blood" && document.uri.scheme === "file" &&
+        document.uri.path.startsWith(root.path + "/")).map(document => document.save()));
+      if (results.includes(false)) void window.showWarningMessage("Some Blood files could not be saved.");
+    }));
   const settings = workspace.getConfiguration("blood");
   const configured = settings.get<string>("server.path");
   let serverOptions: ServerOptions;

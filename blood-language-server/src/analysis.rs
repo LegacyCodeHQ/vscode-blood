@@ -14,6 +14,7 @@ use tree_sitter::{Node, Parser, Tree};
 pub struct Document {
     pub text: String,
     pub tree: Tree,
+    pub version: Option<i32>,
     line_starts: Vec<usize>,
 }
 
@@ -26,7 +27,7 @@ impl Document {
         let tree = parser.parse(&text, None).expect("parsing returns a tree");
         let mut line_starts = vec![0];
         line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-        Document { text, tree, line_starts }
+        Document { text, tree, version: None, line_starts }
     }
 
     /// The byte offset of an LSP position, whose column counts UTF-16 code units.
@@ -108,6 +109,7 @@ pub(crate) struct Declaration {
 #[derive(Default)]
 pub struct Workspace {
     documents: HashMap<PathBuf, Document>,
+    roots: Vec<PathBuf>,
 }
 
 impl Workspace {
@@ -117,6 +119,12 @@ impl Workspace {
 
     pub fn set(&mut self, path: PathBuf, text: String) {
         self.documents.insert(path, Document::parse(text));
+    }
+
+    pub fn set_open(&mut self, path: PathBuf, text: String, version: i32) {
+        let mut document = Document::parse(text);
+        document.version = Some(version);
+        self.documents.insert(path, document);
     }
 
     pub fn close(&mut self, path: PathBuf) {
@@ -136,6 +144,7 @@ impl Workspace {
 
     /// Loads every `.blood` file under `root`, skipping hidden folders and build output.
     pub fn load_dir(&mut self, root: &Path) {
+        self.roots.extend(root.canonicalize().ok());
         self.load(root, false);
     }
 
@@ -214,6 +223,109 @@ impl Workspace {
             }
         }
         found
+    }
+
+    /// Returns the name at the cursor and its unique, supported declaration.
+    fn rename_symbol(&self, path: &Path, offset: usize) -> Option<(Target, Target)> {
+        let document = self.document(path)?;
+        let node = name_at(document, offset)?;
+        if node.kind() != "identifier" || document.tree.root_node().has_error() {
+            return None;
+        }
+        let declarations = self.declarations();
+        let resolved = self.resolve(&declarations, path, document, node);
+        let [declaration] = resolved.as_slice() else { return None };
+        let home = self.document(&declaration.path)?;
+        let binding = name_at(home, declaration.start)?;
+        let owner = binding_owner(binding).or_else(|| binding.parent())?;
+        let supported = match owner.kind() {
+            "fn_item" => owner.parent().is_some_and(|item| item.kind() == "source_file")
+                && declaration_names(owner).len() == 1,
+            "parameter" | "closure_parameter" | "loop_state" => true,
+            "let_statement" => owner.child_by_field_name("pattern")
+                .and_then(dotted_names).is_some_and(|names| names == [binding]),
+            _ => false,
+        };
+        supported.then(|| (target(path, node), declaration.clone()))
+    }
+
+    pub fn prepare_rename(&self, path: &Path, offset: usize) -> Option<Target> {
+        self.rename_symbol(path, offset).map(|(selection, _)| selection)
+    }
+
+    pub fn rename(&self, path: &Path, offset: usize, new_name: &str) -> Result<Vec<Target>, &'static str> {
+        let (selection, declaration) = self.rename_symbol(path, offset)
+            .ok_or("Choose a uniquely resolved local binding, parameter, or top-level function.")?;
+        let mut chars = new_name.bytes();
+        if !chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err("Enter a Blood identifier beginning with a lowercase letter.");
+        }
+        // Check the proposed name in both declaration and expression positions.
+        let probe = Document::parse(format!("fn {new_name}() {{ let {new_name} = 0; {new_name} }}"));
+        let example = probe.tree.root_node();
+        if example.has_error()
+            || name_at(&probe, 3).is_none_or(|name| probe.text_of(name) != new_name)
+            || name_at(&probe, probe.text.rfind(new_name).expect("probe contains the name"))
+                .is_none_or(|name| probe.text_of(name) != new_name)
+        {
+            return Err("The proposed name is reserved in Blood.");
+        }
+        let selected_document = self.document(path).expect("indexed selection");
+        if selected_document.text[selection.start..selection.end] == *new_name {
+            return Ok(vec![]);
+        }
+
+        for document in self.documents.values() {
+            let mut nodes = vec![document.tree.root_node()];
+            while let Some(node) = nodes.pop() {
+                if is_name(node) && strip_raw(document.text_of(node)) == new_name {
+                    return Err("The proposed name already occurs in this workspace.");
+                }
+                nodes.extend(node.named_children(&mut node.walk()));
+            }
+        }
+
+        let affected = self.references(path, offset, true);
+        if !affected.contains(&declaration) || !affected.contains(&selection) {
+            return Err("Could not verify every rename location.");
+        }
+        let declarations = self.declarations();
+        let function = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Function);
+        for edit in &affected {
+            let document = self.document(&edit.path).expect("indexed rename location");
+            let node = name_at(document, edit.start).ok_or("Could not verify a rename location.")?;
+            if document.tree.root_node().has_error() || node.kind() != "identifier"
+                || node.parent().is_some_and(|p| matches!(p.kind(), "field_initializer" | "argument" | "type_segment"))
+                || self.resolve(&declarations, &edit.path, document, node) != [declaration.clone()]
+            {
+                return Err("An affected use is ambiguous or needs a manual edit.");
+            }
+            if edit != &declaration && let Some(function) = function {
+                let names = qualified_names(node);
+                let namespace = if names.len() > 1 {
+                    Some(names[..names.len() - 1].iter().map(|name| document.text_of(*name)).collect::<Vec<_>>().join("."))
+                } else {
+                    document_namespace(document)
+                };
+                if namespace != function.namespace {
+                    return Err("An affected use could not be verified in its namespace.");
+                }
+            }
+        }
+        Ok(affected)
+    }
+
+    pub fn can_edit_from(&self, from: &Path, destination: &Path) -> bool {
+        let (Ok(from), Ok(destination)) = (from.canonicalize(), destination.canonicalize()) else {
+            return false;
+        };
+        if let Some(root) = self.roots.iter().filter(|root| from.starts_with(root)).max_by_key(|root| root.components().count()) {
+            destination.starts_with(root)
+        } else {
+            from == destination
+        }
     }
 
     /// Names to suggest at `offset`: the locals in scope there, then every top-level declaration
@@ -788,16 +900,20 @@ fn signature(document: &Document, item: Node) -> String {
     one_line(header).trim_end_matches([';', '=', ' ']).to_string()
 }
 
+fn document_namespace(document: &Document) -> Option<String> {
+    let root = document.tree.root_node();
+    named_children(root).into_iter().find(|item| item.kind() == "namespace_item")
+        .map(|item| named_children(item).into_iter()
+            .filter(|name| is_name(*name))
+            .map(|name| strip_raw(document.text_of(name)))
+            .collect::<Vec<_>>().join("."))
+}
+
 fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declaration>) {
     let root = document.tree.root_node();
     let mut cursor = root.walk();
     let items: Vec<Node> = root.named_children(&mut cursor).collect();
-    let file_namespace = items.iter()
-        .find(|item| item.kind() == "namespace_item")
-        .map(|item| named_children(*item).into_iter()
-            .filter(|name| is_name(*name))
-            .map(|name| strip_raw(document.text_of(name)))
-            .collect::<Vec<_>>().join("."));
+    let file_namespace = document_namespace(document);
     for item in items {
         let names = declaration_names(item);
         let Some(&last) = names.last() else { continue };
@@ -930,6 +1046,28 @@ mod tests {
                 format!("{}:{}:{}", t.path.display(), line + 1, &doc.text[t.start..t.end])
             })
             .collect()
+    }
+
+    #[test]
+    fn rename_finds_cross_file_edits_and_rejects_existing_names() {
+        let files = [
+            ("api.blood", "namespace demo\nfn answer() -> u64 { 42 }\n"),
+            ("main.blood", "namespace app\nfn f() -> u64 { demo.ans|wer() }\n"),
+        ];
+        let (workspace, offset) = marked(&files, "main.blood");
+        let path = Path::new("main.blood");
+        let edits = workspace.rename(path, offset, "result").unwrap();
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().any(|edit| edit.path == Path::new("api.blood")));
+        assert!(workspace.rename(path, offset, "f").is_err());
+        assert!(workspace.rename(path, offset, "if").is_err());
+    }
+
+    #[test]
+    fn rename_local_refuses_to_change_a_shorthand_field() {
+        let (workspace, offset) = marked(&[("main.blood",
+            "struct Pair { value: u64 }\nfn f(val|ue: u64) -> Pair { Pair { value } }\n")], "main.blood");
+        assert!(workspace.rename(Path::new("main.blood"), offset, "amount").is_err());
     }
 
     #[test]

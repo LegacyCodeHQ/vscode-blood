@@ -6,6 +6,7 @@ mod folding;
 mod grammar;
 mod semantic;
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use std::str::FromStr;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, References, Request as _,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, PrepareRenameRequest, References, Rename, Request as _,
     SemanticTokensFullRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
@@ -23,7 +24,8 @@ use lsp_types::{
     SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
     DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
-    SaveOptions, TextDocumentSyncOptions,
+    DocumentChanges, OptionalVersionedTextDocumentIdentifier, RenameOptions, RenameParams, SaveOptions,
+    TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncOptions, TextEdit, WorkspaceEdit,
 };
 
 use analysis::Workspace;
@@ -73,6 +75,7 @@ pub fn capabilities() -> ServerCapabilities {
         })),
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions { prepare_provider: Some(true), work_done_progress_options: Default::default() })),
         document_highlight_provider: Some(OneOf::Left(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
@@ -108,6 +111,9 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
         crossbeam_channel::never()
     };
 
+    let versioned_edits = params.capabilities.workspace.as_ref()
+        .and_then(|workspace| workspace.workspace_edit.as_ref())
+        .and_then(|edit| edit.document_changes).unwrap_or(false);
     let mut workspace = Workspace::new();
     let colors = Highlights::new();
     for root in workspace_roots(&params) {
@@ -167,13 +173,13 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 let response = if let Some(compiler) = compiler.as_mut().filter(|_| {
                     matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD)
                 }) {
-                    let fallback = handle_request(&workspace, &colors, request.clone());
+                    let fallback = handle_request(&workspace, &colors, request.clone(), versioned_edits);
                     match compiler.navigate(request, fallback) {
                         Ok(()) => continue,
                         Err(fallback) => fallback,
                     }
                 } else {
-                    handle_request(&workspace, &colors, request)
+                    handle_request(&workspace, &colors, request, versioned_edits)
                 };
                 connection.sender.send(Message::Response(response))?;
             }
@@ -216,7 +222,7 @@ fn uri_of(path: &std::path::Path) -> Option<Uri> {
     Uri::from_str(url::Url::from_file_path(path).ok()?.as_str()).ok()
 }
 
-fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request) -> Response {
+fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, versioned_edits: bool) -> Response {
     match request.method.as_str() {
         SemanticTokensFullRequest::METHOD => {
             let result = serde_json::from_value::<SemanticTokensParams>(request.params).ok().and_then(|params| {
@@ -246,6 +252,24 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request) 
                 .ok()
                 .map(|params| highlights(workspace, params));
             Response::new_ok(request.id, result)
+        }
+        PrepareRenameRequest::METHOD => {
+            let result = serde_json::from_value::<TextDocumentPositionParams>(request.params).ok()
+                .and_then(|params| {
+                    let path = path_of(&params.text_document.uri)?;
+                    let offset = workspace.document(&path)?.offset(params.position.line, params.position.character);
+                    location(workspace, &workspace.prepare_rename(&path, offset)?).map(|location| location.range)
+                });
+            Response::new_ok(request.id, result)
+        }
+        Rename::METHOD => {
+            let result = serde_json::from_value::<RenameParams>(request.params)
+                .map_err(|_| "Invalid rename request.")
+                .and_then(|params| rename(workspace, params, versioned_edits));
+            match result {
+                Ok(edit) => Response::new_ok(request.id, edit),
+                Err(message) => Response::new_err(request.id, lsp_server::ErrorCode::InvalidRequest as i32, message.into()),
+            }
         }
         References::METHOD => {
             let result = serde_json::from_value::<ReferenceParams>(request.params)
@@ -321,6 +345,50 @@ fn location(workspace: &Workspace, target: &analysis::Target) -> Option<Location
     let (start_line, start_char) = document.position(target.start);
     let (end_line, end_char) = document.position(target.end);
     Some(Location::new(uri_of(&target.path)?, Range::new(Position::new(start_line, start_char), Position::new(end_line, end_char))))
+}
+
+fn rename(workspace: &Workspace, params: RenameParams, versioned: bool) -> Result<WorkspaceEdit, &'static str> {
+    let position = params.text_document_position;
+    let path = path_of(&position.text_document.uri).ok_or("Rename requires a file.")?;
+    let document = workspace.document(&path).ok_or("Open the Blood file before renaming.")?;
+    let offset = document.offset(position.position.line, position.position.character);
+    let targets = workspace.rename(&path, offset, &params.new_name)?;
+    let mut by_file: HashMap<PathBuf, Vec<analysis::Target>> = HashMap::new();
+    for target in targets {
+        by_file.entry(target.path.clone()).or_default().push(target);
+    }
+
+    let mut edit = WorkspaceEdit::default();
+    let mut changes = HashMap::new();
+    let mut versioned_changes = Vec::new();
+    for (destination, targets) in by_file {
+        let document = workspace.document(&destination).ok_or("An affected file was closed.")?;
+        if !workspace.can_edit_from(&path, &destination) {
+            return Err("Rename would edit a file outside this workspace folder.");
+        }
+        if document.version.is_none() && std::fs::read_to_string(destination).ok().as_ref() != Some(&document.text) {
+            return Err("An affected file changed on disk. Open it and retry the rename.");
+        }
+        let uri = uri_of(&targets[0].path).ok_or("An affected file has no file URI.")?;
+        let edits: Vec<_> = targets.iter().map(|target| {
+            let range = location(workspace, target).expect("verified rename location").range;
+            TextEdit::new(range, params.new_name.clone())
+        }).collect();
+        if versioned {
+            versioned_changes.push(TextDocumentEdit {
+                text_document: OptionalVersionedTextDocumentIdentifier { uri, version: document.version },
+                edits: edits.into_iter().map(OneOf::Left).collect(),
+            });
+        } else {
+            changes.insert(uri, edits);
+        }
+    }
+    if versioned {
+        edit.document_changes = Some(DocumentChanges::Edits(versioned_changes));
+    } else {
+        edit.changes = Some(changes);
+    }
+    Ok(edit)
 }
 
 fn workspace_symbols(workspace: &Workspace, query: &str) -> Vec<SymbolInformation> {
@@ -439,7 +507,7 @@ fn handle_notification(workspace: &mut Workspace, notification: Notification) {
         DidOpenTextDocument::METHOD => {
             if let Ok(params) = serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(notification.params) {
                 if let Some(path) = path_of(&params.text_document.uri) {
-                    workspace.set(path, params.text_document.text);
+                    workspace.set_open(path, params.text_document.text, params.text_document.version);
                 }
             }
         }
@@ -447,7 +515,7 @@ fn handle_notification(workspace: &mut Workspace, notification: Notification) {
             if let Ok(params) = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(notification.params) {
                 // Full sync: the last change holds the whole text.
                 if let (Some(path), Some(change)) = (path_of(&params.text_document.uri), params.content_changes.into_iter().last()) {
-                    workspace.set(path, change.text);
+                    workspace.set_open(path, change.text, params.text_document.version);
                 }
             }
         }

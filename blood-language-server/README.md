@@ -18,6 +18,8 @@ It indexes every `.blood` file in the workspace and supports:
   field's type, and the `///` doc comment above the declaration.
 - Find references: every use of a name that resolves to the same declaration,
   across the workspace for top-level names and within scope for locals.
+- Rename Symbol: preview edits to uniquely resolved locals, parameters, and
+  top-level functions. Rename checks for existing names and ambiguous edits.
 - Document highlight: the uses of the name under the cursor in the current
   file, with its declaration marked as a write.
 - Document and workspace symbols: browse declarations in the current file or
