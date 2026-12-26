@@ -1,12 +1,15 @@
 # Blood for VS Code
 
-Language support for [Blood](https://blood-lang.org/) in VS Code.
+Write [Blood](https://blood-lang.org/) with compiler diagnostics as you type,
+code completion, and cross-file navigation in VS Code.
 
-For `.blood` files, the extension provides:
-
-- go-to-definition, find references, highlighting a symbol's uses, hover,
-  completion, symbols, and folding through `blood-language-server`
-- syntax highlighting, bracket matching, comment toggling and a file icon
+- Jump to a definition, find references, and inspect signatures and docs on
+  hover.
+- Complete names and members of types defined in your workspace with the
+  standalone language server.
+- Catch compiler errors as you edit when the Blood compiler is installed.
+- Browse document and workspace symbols, fold code, and get syntax highlighting
+  as soon as you open a `.blood` file.
 
 Basic syntax highlighting is available with either server or with no server
 running. The extension bundles Anomaly's
