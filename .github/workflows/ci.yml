@@ -9,20 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  # The grammar's own checks, so its status does not depend on the other projects.
-  tree-sitter-blood:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tree-sitter-blood
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup-node-bun
-      - run: bun run check:generated
-      - run: bun run test
-      - run: go test ./...
-      - run: cargo test -p tree-sitter-blood
-
   blood-language-server:
     runs-on: ubuntu-latest
     steps:

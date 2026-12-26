@@ -77,6 +77,7 @@ cargo build -p blood-language-server
 cargo test -p blood-language-server
 ```
 
-`cargo test -p blood-language-server -- --ignored --nocapture` indexes the
-sources `bun run coverage` downloads into `tree-sitter-blood/.sources` and reports how
-many plain calls resolve.
+The optional tests for the original Thorn and Psychoscript corpus require
+`BLOOD_LEGACY_TEST_SOURCES` to point to the folder containing those two
+checkouts. Run them with
+`cargo test -p blood-language-server -- --ignored --nocapture`.

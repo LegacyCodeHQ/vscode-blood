@@ -253,12 +253,11 @@ mod tests {
         }
     }
 
-    /// Colors the Blood sources `bun run coverage` downloads into tree-sitter-blood/.sources and
-    /// reports the slowest file. Run with `cargo test -- --ignored --nocapture`.
+    /// Colors the historical Blood corpus and reports the slowest file.
     #[test]
     #[ignore]
     fn colors_every_real_file() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tree-sitter-blood/.sources");
+        let root = crate::grammar::legacy_test_sources();
         let highlights = Highlights::new();
         let (mut files, mut tokens, mut slowest) = (0, 0, (std::time::Duration::ZERO, String::new()));
         let mut stack = vec![root];
@@ -279,7 +278,7 @@ mod tests {
                 }
             }
         }
-        assert!(files > 0, "no sources; run `bun run coverage` in tree-sitter-blood first");
+        assert!(files > 0, "no Blood files in BLOOD_LEGACY_TEST_SOURCES");
         println!("{files} files, {tokens} tokens; slowest {:?}: {}", slowest.0, slowest.1);
     }
 }

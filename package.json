@@ -3,7 +3,6 @@
   "private": true,
   "description": "Language tooling for Blood",
   "workspaces": [
-    "tree-sitter-blood",
     "extensions/vscode"
   ],
   "packageManager": "bun@1.4.4"

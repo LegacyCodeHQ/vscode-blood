@@ -1233,8 +1233,7 @@ mod tests {
     }
 }
 
-/// Indexes the Blood sources `bun run coverage` downloads into tree-sitter-blood/.sources and reports how
-/// many plain calls resolve. Run with `cargo test -- --ignored --nocapture`.
+/// Reports how many plain calls resolve in the historical Thorn and Psychoscript corpus.
 #[cfg(test)]
 mod real_sources {
     use super::*;
@@ -1242,7 +1241,7 @@ mod real_sources {
     #[test]
     #[ignore]
     fn plain_calls_resolve() {
-        let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tree-sitter-blood/.sources");
+        let sources = crate::grammar::legacy_test_sources();
         for project in ["thorn", "psychoscript/blood"] {
             let mut workspace = Workspace::new();
             workspace.load_dir_including_hidden(&sources.join(project));
@@ -1283,7 +1282,7 @@ mod real_sources_timing {
     #[test]
     #[ignore]
     fn references_are_fast_enough() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tree-sitter-blood/.sources/psychoscript/blood");
+        let root = crate::grammar::legacy_test_sources().join("psychoscript/blood");
         let mut workspace = Workspace::new();
         workspace.load_dir_including_hidden(&root);
         let (path, document) = workspace
