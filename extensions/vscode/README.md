@@ -22,9 +22,10 @@ grammar and associated license together and update the version linked here.
 The default standalone server uses `blood lsp` for compiler diagnostics,
 hover, and go-to-definition when Blood is installed on PATH. It falls back to
 its own index for navigation and continues to provide completion, references,
-document highlights, and semantic tokens. Set `BLOOD_COMPILER` in the VS Code
-process environment to choose the Blood executable, or set it to an empty
-string to disable compiler integration.
+document highlights, and semantic tokens. Set `blood.compiler.path` or
+`BLOOD_COMPILER` in the VS Code process environment to choose the Blood
+executable. An empty `BLOOD_COMPILER` disables compiler integration when
+`blood.compiler.path` is unset.
 
 To run only the compiler's built-in server, set `blood.server.backend` to
 `compiler` and reload the VS Code window. The extension launches `blood lsp`

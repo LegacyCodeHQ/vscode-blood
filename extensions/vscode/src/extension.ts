@@ -39,11 +39,15 @@ export async function activate(context: ExtensionContext): Promise<void> {
     }));
   const settings = workspace.getConfiguration("blood");
   const configured = settings.get<string>("server.path");
+  const compilerPath = settings.get<string>("compiler.path");
   let serverOptions: ServerOptions;
   try {
     serverOptions = settings.get("server.backend") === "compiler"
-      ? compilerServer(configured, process.env.PATH, process.platform)
-      : { command: await standaloneCommand(context, configured) };
+      ? compilerServer(configured || compilerPath || process.env.BLOOD_COMPILER, process.env.PATH, process.platform)
+      : {
+        command: await standaloneCommand(context, configured),
+        options: compilerPath ? { env: { ...process.env, BLOOD_COMPILER: compilerPath } } : undefined,
+      };
   } catch (error) {
     window.showErrorMessage(`Blood: ${error instanceof Error ? error.message : error}`);
     return;
