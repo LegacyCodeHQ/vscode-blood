@@ -1,0 +1,18 @@
+namespace invoice_demo
+
+/// The two inputs to an invoice total.
+struct Invoice {
+    subtotal: u64,
+    tax_percent: u64,
+}
+
+/// Add the invoice tax to the subtotal.
+fn total(invoice: Invoice) -> u64 {
+    let tax = invoice.subtotal * invoice.tax_percent / 100
+    invoice.subtotal + tax
+}
+
+test "adds tax to the subtotal" {
+    let invoice = Invoice { subtotal: 300, tax_percent: 20 }
+    assert total(invoice) == 360
+}

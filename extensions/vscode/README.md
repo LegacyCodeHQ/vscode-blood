@@ -8,6 +8,8 @@ code completion, and cross-file navigation in VS Code.
 - Complete names and members of types defined in your workspace with the
   standalone language server.
 - Catch compiler errors as you edit when the Blood compiler is installed.
+- Run tests from Test Explorer, apply lint quick fixes, and debug Blood
+  programs with source breakpoints on macOS and Linux.
 - Browse document and workspace symbols, fold code, and get syntax highlighting
   as soon as you open a `.blood` file.
 

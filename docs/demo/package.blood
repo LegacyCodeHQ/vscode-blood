@@ -1,0 +1,5 @@
+Package {
+    name: "invoice_demo"
+    version: "0.1.0"
+    entry: "invoice_demo.main"
+}

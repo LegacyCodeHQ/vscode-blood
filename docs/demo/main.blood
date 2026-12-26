@@ -1,0 +1,7 @@
+namespace invoice_demo
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let invoice = Invoice { subtotal: 300, tax_percent: 20 }
+    let amount = total(invoice)
+    std.sys.Stdio.write_out("Invoice total: $amount\n")?
+}
