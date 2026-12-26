@@ -10,7 +10,15 @@ interface TestEntry {
 interface Choice {
   name: string;
   refusal?: string;
-  observation?: { stop: string; detail?: string; stdout?: string; stderr?: string; rerun?: string };
+  observation?: {
+    stop: string;
+    detail?: string;
+    stdout?: string;
+    stderr?: string;
+    rerun?: string;
+    reduced?: string;
+    original?: string;
+  };
 }
 
 interface TestReport {
@@ -34,7 +42,7 @@ function selectedCases(request: TestRunRequest, cases: Iterable<Case>): Case[] {
 
 function reportCase(run: TestRun, test: Case, choice?: Choice): void {
   const observation = choice?.observation;
-  test.token = observation?.rerun?.match(/\bbt1_[a-zA-Z0-9_-]+\b/)?.[0];
+  test.token = [observation?.reduced, observation?.original].find(token => token?.startsWith("bt1_"));
   for (const text of [observation?.stdout, observation?.stderr, observation?.rerun]) {
     if (text) run.appendOutput(text.replace(/\r?\n/g, "\r\n") + "\r\n", undefined, test.item);
   }
