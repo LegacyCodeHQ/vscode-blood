@@ -6,3 +6,4 @@ tsconfig.json
 .gitignore
 build/**
 design/**
+images/blood-editor-demo.gif

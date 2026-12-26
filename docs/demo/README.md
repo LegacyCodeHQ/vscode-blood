@@ -1,8 +1,8 @@
-# Blood extension recording
+# Blood extension demo
 
-[Watch the editor demo](blood-editor-demo.mp4) · [Test Explorer](test-explorer.png) · [Debugger](debugger.png)
+Browse the [individual feature screenshots](screenshots/README.md).
 
-Use a local build so the recording shows the features on this branch. From
+Use a local build so the screenshots show the features on this branch. From
 the repository root, build the server and package the extension.
 
 ```sh
@@ -14,7 +14,7 @@ Install the resulting VSIX in a clean VS Code or VSCodium profile. In that
 profile, set `blood.server.path` to the absolute path to
 `target/debug/blood-language-server`, and point `blood.compiler.path` to
 your Blood compiler if it is outside PATH. Restart the extension host.
-Open a copy of this folder as its own workspace so the recording edits
+Open a copy of this folder as its own workspace so the demo edits
 stay separate from the checked-in example.
 
 ## Suggested shots
@@ -36,6 +36,4 @@ For a longer demo, add any of these shots:
 - Put a gutter breakpoint on `let tax` in `invoice.blood`. Start **Debug Blood
   program**, show the call stack at the breakpoint, then step once.
 
-Keep the first four shots short enough to understand at the store page's
-display size. The extension README embeds the listing GIF from
-`extensions/vscode/images/blood-editor-demo.gif`.
+Keep the relevant editor pane visible and close auxiliary views before capturing each shot.

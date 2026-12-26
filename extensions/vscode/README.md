@@ -19,8 +19,6 @@ running. The extension bundles Anomaly's
 under its [MIT license](syntaxes/LICENSE). When updating it, copy the upstream
 grammar and associated license together and update the version linked here.
 
-![Blood for VS Code demo showing field completion, cross-file definition, and a compiler error clearing after an edit](https://raw.githubusercontent.com/LegacyCodeHQ/vscode-blood/main/extensions/vscode/images/blood-editor-demo.gif)
-
 ## Language server
 
 The default standalone server uses `blood lsp` for compiler diagnostics,
