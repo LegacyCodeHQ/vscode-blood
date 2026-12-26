@@ -18,10 +18,8 @@ The repository also contains two projects the extension uses:
   the extension runs by default. It provides completion, references, and semantic
   highlighting, and uses the Blood compiler for diagnostics and navigation when
   available. The extension can also run the compiler's built-in `blood lsp` directly.
-- [`tree-sitter-blood/`](tree-sitter-blood): the grammar that server is built
-  on. It is no longer maintained. Use
-  [Anomaly's Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood)
-  instead.
+- [`tree-sitter-blood/`](tree-sitter-blood): the retired standalone grammar.
+  The language server uses [Anomaly's Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood).
 
 For Zed, use [Anomaly's extension](https://github.com/anomalyco/blood/tree/dev/editors/zed).
 

@@ -8,7 +8,7 @@ pub fn ranges(document: &Document) -> Vec<FoldingRange> {
     let mut comments = Vec::new();
     let mut pending = vec![document.tree.root_node()];
     while let Some(node) = pending.pop() {
-        if matches!(node.kind(), "comment" | "doc_comment") {
+        if matches!(node.kind(), "line_comment" | "doc_comment") {
             let position = node.start_position();
             let prefix = &document.text[node.start_byte() - position.column..node.start_byte()];
             if prefix.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {

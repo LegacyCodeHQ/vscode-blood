@@ -3,6 +3,7 @@
 mod analysis;
 mod compiler;
 mod folding;
+mod grammar;
 mod semantic;
 
 use std::error::Error;

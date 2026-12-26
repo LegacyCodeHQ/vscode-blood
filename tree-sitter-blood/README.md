@@ -5,8 +5,7 @@ A [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammar for the
 
 > **No longer maintained.** Use
 > [Anomaly's official Tree-sitter grammar](https://github.com/anomalyco/tree-sitter-blood).
-> This grammar targets Blood 0.0.2 and stays in the repository only because
-> `blood-language-server` is built on it.
+> This grammar targets Blood 0.0.2. The language server now uses Anomaly's grammar.
 
 ## Installation
 

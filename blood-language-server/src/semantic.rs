@@ -54,9 +54,9 @@ fn token_for(capture: &str) -> Option<(u32, u32)> {
         "keyword.operator" => (T::KEYWORD, 0),
         c if c == "keyword" || c.starts_with("keyword.") => (T::KEYWORD, 0),
         "boolean" => (T::KEYWORD, 0),
-        "comment.documentation" => (T::COMMENT, modifier_bit(M::DOCUMENTATION)),
+        "comment.doc" => (T::COMMENT, modifier_bit(M::DOCUMENTATION)),
         "comment" => (T::COMMENT, 0),
-        "string" | "string.special" | "string.escape" | "character" => (T::STRING, 0),
+        "string" | "string.special" | "string.special.symbol" | "string.escape" | "character" => (T::STRING, 0),
         "number" | "number.float" => (T::NUMBER, 0),
         "operator" => (T::OPERATOR, 0),
         "function" | "function.call" => (T::FUNCTION, 0),
@@ -64,11 +64,11 @@ fn token_for(capture: &str) -> Option<(u32, u32)> {
         "type" => (T::TYPE, 0),
         "type.builtin" => (T::TYPE, modifier_bit(M::DEFAULT_LIBRARY)),
         // Variants: `.None`, `Option.Some`, and the names in variant patterns.
-        "constructor" => (T::ENUM_MEMBER, 0),
+        "constructor" | "variant" => (T::ENUM_MEMBER, 0),
         "module" => (T::NAMESPACE, 0),
         "constant" => (T::VARIABLE, modifier_bit(M::READONLY)),
         "variable" => (T::VARIABLE, 0),
-        "variable.builtin" => (T::VARIABLE, modifier_bit(M::DEFAULT_LIBRARY)),
+        "variable.builtin" | "variable.special" => (T::VARIABLE, modifier_bit(M::DEFAULT_LIBRARY)),
         "variable.parameter" => (T::PARAMETER, 0),
         "property" => (T::PROPERTY, 0),
         "attribute" => (T::DECORATOR, 0),
@@ -86,7 +86,8 @@ pub struct Highlights {
 
 impl Highlights {
     pub fn new() -> Highlights {
-        let query = Query::new(&tree_sitter_blood::LANGUAGE.into(), tree_sitter_blood::HIGHLIGHTS_QUERY)
+        let source = format!("{}\n{}", crate::grammar::HIGHLIGHTS, LSP_CAPTURES);
+        let query = Query::new(&crate::grammar::LANGUAGE.into(), &source)
             .expect("the grammar's highlight query compiles");
         let tokens = query.capture_names().iter().map(|name| token_for(name)).collect();
         Highlights { query, tokens }
@@ -118,6 +119,18 @@ impl Highlights {
         encode(document, &paint)
     }
 }
+
+// Keep the standalone server's token distinctions where the editor query uses
+// fewer categories. Later patterns override upstream captures on the same node.
+const LSP_CAPTURES: &str = r#"
+  (needs_clause (brace_list [(identifier) (raw_identifier)] @type))
+  (fails_clause (brace_list [(identifier) (raw_identifier)] @type))
+  (member_expr object: (primary (path (path_segment [(identifier) (raw_identifier)] @variable))))
+  (call_expr function: (member_expr property: [(identifier) (raw_identifier)] @function.method.call))
+  (generic_call_expr function: (member_expr property: [(identifier) (raw_identifier)] @function.method.call))
+  ((primary (path (path_segment [(identifier) (raw_identifier)] @constant)))
+    (#match? @constant "^(r#)?[A-Z][A-Z0-9_]*$"))
+"#;
 
 /// Turns runs of equally painted bytes into LSP tokens, split at line ends, since a token may
 /// not span lines.
@@ -212,8 +225,7 @@ mod tests {
         assert_eq!(kind_of(&tokens, "\"x\""), "string");
         assert_eq!(kind_of(&tokens, "// note"), "comment");
         assert_eq!(kind_of(&tokens, "return"), "keyword");
-        // In an expression, `std.math.max(…)` parses as member access; the grammar's query colors
-        // it so, and the server follows the query.
+        // A qualified call distinguishes the object from its function.
         assert_eq!(kind_of(&tokens, "std"), "variable");
         assert_eq!(kind_of(&tokens, "max"), "method");
         assert_eq!(kind_of(&tokens, "2"), "number");

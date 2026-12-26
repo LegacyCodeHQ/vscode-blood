@@ -7,7 +7,7 @@ releases and maintain the standalone server while those editing features
 remain gaps in the official server.
 
 A language server for [Blood](https://github.com/anomalyco/blood), built on the
-Tree-sitter grammar in [`tree-sitter-blood/`](../tree-sitter-blood).
+[official Anomaly Tree-sitter grammar pinned to Blood v0.0.23](vendor/anomaly-blood).
 
 It indexes every `.blood` file in the workspace and supports:
 

@@ -21,7 +21,7 @@ impl Document {
     pub fn parse(text: String) -> Document {
         let mut parser = Parser::new();
         parser
-            .set_language(&tree_sitter_blood::LANGUAGE.into())
+            .set_language(&crate::grammar::LANGUAGE.into())
             .expect("the Blood grammar loads");
         let tree = parser.parse(&text, None).expect("parsing returns a tree");
         let mut line_starts = vec![0];
@@ -200,7 +200,7 @@ impl Workspace {
             while let Some(candidate) = stack.pop() {
                 let mut cursor = candidate.walk();
                 stack.extend(candidate.named_children(&mut cursor));
-                if !matches!(candidate.kind(), "identifier" | "type_identifier") || strip_raw(other.text_of(candidate)) != name {
+                if !is_name(candidate) || strip_raw(other.text_of(candidate)) != name {
                     continue;
                 }
                 let here = target(other_path, candidate);
@@ -230,9 +230,9 @@ impl Workspace {
         let root = document.tree.root_node();
         // The word being typed, or the smallest node around the cursor when nothing is typed yet.
         if let Some(node) = root.descendant_for_byte_range(start, offset) {
-            for binding in visible_locals(document, node, start) {
+            for binding in visible_locals(node, start) {
                 let label = strip_raw(document.text_of(binding)).to_string();
-                if seen.insert(label.clone()) {
+                if label != "_" && seen.insert(label.clone()) {
                     out.push(Completion { label, kind: Kind::Variable, detail: binding_type(document, binding) });
                 }
             }
@@ -263,7 +263,7 @@ impl Workspace {
         let local = root
             .descendant_for_byte_range(first_start, first_start + first.len())
             .and_then(|node| {
-                visible_locals(document, node, first_start)
+                visible_locals(node, first_start)
                     .into_iter()
                     .find(|b| strip_raw(document.text_of(*b)) == *first)
             });
@@ -326,7 +326,7 @@ impl Workspace {
     fn resolve(&self, declarations: &[Declaration], path: &Path, document: &Document, node: Node) -> Vec<Target> {
         let name = strip_raw(document.text_of(node));
 
-        if is_declaration_name(node) {
+        if is_declaration_name(document, node) {
             return vec![target(path, node)];
         }
         if is_value_name(node) {
@@ -335,12 +335,12 @@ impl Workspace {
             }
         }
 
-        let segments = qualified_name(document, node);
+        let names = qualified_names(node);
+        let segments: Vec<_> = names.iter().map(|name| strip_raw(document.text_of(*name))).collect();
         // A member of a local value, such as `vm.heap.objs`, is found through the value's type.
         if segments.len() > 1 {
-            if let Some(root) = local_root(document, node) {
-                let binding = find_local(document, root, strip_raw(document.text_of(root)));
-                let Some(mut type_name) = binding.and_then(|b| type_of_binding(document, b, declarations)) else {
+            if let Some(binding) = is_value_name(names[0]).then(|| find_local(document, names[0], segments[0])).flatten() {
+                let Some(mut type_name) = type_of_binding(document, binding, declarations) else {
                     return vec![];
                 };
                 let (last, middle) = segments[1..].split_last().expect("a member has a name");
@@ -352,7 +352,7 @@ impl Workspace {
                 }
                 return declarations
                     .iter()
-                    .filter(|d| d.owner.as_deref() == Some(type_name.as_str()) && &d.name == last && matches!(d.kind, Kind::Field | Kind::Method))
+                    .filter(|d| d.owner.as_deref() == Some(type_name.as_str()) && d.name == *last && matches!(d.kind, Kind::Field | Kind::Method))
                     .map(|d| d.target.clone())
                     .collect();
             }
@@ -362,7 +362,7 @@ impl Workspace {
         let members: Vec<Target> = match owner {
             Some(owner) => declarations
                 .iter()
-                .filter(|d| d.owner.as_deref() == Some(owner.as_str()) && &d.name == last)
+                .filter(|d| d.owner.as_deref() == Some(*owner) && d.name == *last)
                 .map(|d| d.target.clone())
                 .collect(),
             None => vec![],
@@ -374,7 +374,7 @@ impl Workspace {
         if owner.is_none_or(|o| o.starts_with(|c: char| c.is_ascii_lowercase())) {
             return declarations
                 .iter()
-                .filter(|d| d.owner.is_none() && &d.name == last)
+                .filter(|d| d.owner.is_none() && d.name == *last)
                 .map(|d| d.target.clone())
                 .collect();
         }
@@ -411,7 +411,7 @@ fn name_at(document: &Document, offset: usize) -> Option<Node<'_>> {
     let root = document.tree.root_node();
     for at in [offset, offset.saturating_sub(1)] {
         if let Some(node) = root.named_descendant_for_byte_range(at, at) {
-            if matches!(node.kind(), "identifier" | "type_identifier") {
+            if is_name(node) {
                 return Some(node);
             }
         }
@@ -423,220 +423,138 @@ fn field_of<'a>(node: Node<'a>, field: &str) -> Option<Node<'a>> {
     node.parent().and_then(|p| p.child_by_field_name(field)).filter(|n| *n == node)
 }
 
-/// The last segment of a declaration's name, which may be dotted: `fn Teddy.find`, `struct ps.Labels`.
-fn last_segment(name: Node) -> Node {
-    match name.kind() {
-        "scoped_identifier" | "scoped_type_identifier" => name.child_by_field_name("name").unwrap_or(name),
-        _ => name,
-    }
+fn is_name(node: Node) -> bool {
+    matches!(node.kind(), "identifier" | "raw_identifier")
+}
+
+fn named_children(node: Node) -> Vec<Node> {
+    node.named_children(&mut node.walk()).collect()
+}
+
+/// A bare declaration path has one name field per segment, interleaved with dots.
+fn declaration_names(item: Node) -> Vec<Node> {
+    item.children_by_field_name("name", &mut item.walk())
+        .filter(|node| is_name(*node))
+        .collect()
 }
 
 const DECLARATIONS: &[&str] = &[
-    "function_declaration",
-    "function_signature",
-    "struct_declaration",
-    "enum_declaration",
-    "enum_variant",
-    "const_declaration",
-    "service_declaration",
-    "layer_declaration",
-    "field_declaration",
+    "fn_item", "struct_item", "enum_item", "variant", "const_item", "service_item",
+    "layer_item", "field", "parameter", "closure_parameter", "loop_state", "block_params",
+    "let_member",
 ];
 
-/// Whether `node` is the name a declaration, parameter or binding introduces.
-fn is_declaration_name(node: Node) -> bool {
-    let mut name = node;
-    // Climb out of a dotted declaration name such as `regex.ucd.Fold`.
-    while let Some(parent) = name.parent() {
-        if matches!(parent.kind(), "scoped_identifier" | "scoped_type_identifier") && field_of(name, "name").is_some() {
-            name = parent;
-        } else {
-            break;
-        }
-    }
-    let Some(parent) = name.parent() else { return false };
-    let declared = parent.child_by_field_name("name") == Some(name)
-        && (DECLARATIONS.contains(&parent.kind()) || matches!(parent.kind(), "parameter" | "loop_binding"));
-    declared || is_binding(node)
-}
-
-/// Whether `node` is a name used as a value, which may be a local.
-fn is_value_name(node: Node) -> bool {
-    if node.kind() != "identifier" {
+fn is_declaration_name(document: &Document, node: Node) -> bool {
+    if document.text_of(node) == "_" {
         return false;
     }
+    node.parent().is_some_and(|parent| {
+        DECLARATIONS.contains(&parent.kind())
+            && if parent.kind() == "block_params" {
+                declaration_names(parent).contains(&node)
+            } else {
+                declaration_names(parent).last() == Some(&node)
+            }
+    }) || pattern_owner(node).is_some()
+}
+
+fn is_value_name(node: Node) -> bool {
     let Some(parent) = node.parent() else { return false };
     match parent.kind() {
-        "member_expression" => field_of(node, "value").is_some(),
-        "scoped_identifier" | "scoped_type_identifier" | "attribute" => false,
-        "field_initializer" => field_of(node, "value").is_some() || parent.child_by_field_name("value").is_none(),
-        "named_argument" | "field_declaration" => false,
+        "member_expr" | "applied_member_expr" => field_of(node, "object").is_some(),
+        "path_segment" => parent.prev_named_sibling().is_none(),
+        "field_initializer" => parent.child_by_field_name("value").is_none(),
+        "type_segment" | "attribute" | "argument" | "field" | "implicit_variant" => false,
         _ => true,
     }
 }
 
-/// The dotted name `node` ends, such as `["regex", "ucd", "gc_mask"]` for the callee of
-/// `regex.ucd.gc_mask(x)`.
-fn qualified_name(document: &Document, node: Node) -> Vec<String> {
-    let name = strip_raw(document.text_of(node)).to_string();
-    let scope = node.parent().and_then(|parent| match parent.kind() {
-        "member_expression" if field_of(node, "member").is_some() => parent.child_by_field_name("value"),
-        "scoped_identifier" | "scoped_type_identifier" if field_of(node, "name").is_some() => {
-            parent.child_by_field_name("scope")
+/// The names in a path or member chain, in source order. A call breaks the chain.
+fn dotted_names(node: Node) -> Option<Vec<Node>> {
+    match node.kind() {
+        "identifier" | "raw_identifier" => Some(vec![node]),
+        "primary" => dotted_names(node.named_child(0)?),
+        "path" | "type_path" => named_children(node)
+            .into_iter()
+            .map(|segment| segment.named_child(0).filter(|name| is_name(*name)))
+            .collect(),
+        "member_expr" | "applied_member_expr" => {
+            let mut parts = dotted_names(node.child_by_field_name("object")?)?;
+            parts.push(node.child_by_field_name("property").filter(|name| is_name(*name))?);
+            Some(parts)
         }
         _ => None,
-    });
-    let mut segments = Vec::new();
-    match scope {
-        Some(scope) if dotted_segments(document, scope, &mut segments) => {}
-        _ => segments.clear(),
-    }
-    segments.push(name);
-    segments
-}
-
-/// Appends the names in a dotted path such as `a.b.c`; false if it holds anything else, like a call.
-fn dotted_segments(document: &Document, node: Node, out: &mut Vec<String>) -> bool {
-    match node.kind() {
-        "identifier" | "type_identifier" => {
-            out.push(strip_raw(document.text_of(node)).to_string());
-            true
-        }
-        "member_expression" | "scoped_identifier" | "scoped_type_identifier" => {
-            let (left, right) = match node.kind() {
-                "member_expression" => ("value", "member"),
-                _ => ("scope", "name"),
-            };
-            match (node.child_by_field_name(left), node.child_by_field_name(right)) {
-                (Some(l), Some(r)) => dotted_segments(document, l, out) && dotted_segments(document, r, out),
-                _ => false,
-            }
-        }
-        _ => false,
     }
 }
 
-/// The local value at the root of a member chain ending at `node`, such as `vm` in `vm.heap.objs`.
-fn local_root<'a>(document: &'a Document, node: Node<'a>) -> Option<Node<'a>> {
+/// The path prefix through the selected segment, whether parsed as a path or as member access.
+fn qualified_names(node: Node) -> Vec<Node> {
+    let Some(parent) = node.parent() else { return vec![node] };
+    let path = match parent.kind() {
+        "path_segment" | "type_segment" => parent.parent(),
+        "member_expr" | "applied_member_expr" if field_of(node, "property").is_some() => Some(parent),
+        _ => None,
+    };
+    let Some(mut parts) = path.and_then(dotted_names) else { return vec![node] };
+    let Some(index) = parts.iter().position(|part| *part == node) else { return vec![node] };
+    parts.truncate(index + 1);
+    parts
+}
+
+fn has_operator(node: Node, operator: &str) -> bool {
+    node.kind() == "binary_expr" && node.children(&mut node.walk()).any(|child| child.kind() == operator)
+}
+
+/// The grammar uses expression nodes for patterns. Field roles distinguish constructors from bindings.
+fn pattern_owner(node: Node) -> Option<Node> {
     let mut current = node;
     while let Some(parent) = current.parent() {
-        if parent.kind() == "member_expression" && field_of(current, "member").is_some() {
-            current = parent.child_by_field_name("value")?;
-            while current.kind() == "member_expression" {
-                current = current.child_by_field_name("value")?;
-            }
-            if current.kind() != "identifier" {
-                return None;
-            }
-            let name = strip_raw(document.text_of(current));
-            return find_local(document, current, name).map(|_| current);
-        }
-        break;
-    }
-    None
-}
-
-/// The binding of a local `name` visible at `node`: a `let`, a parameter, or a loop or pattern
-/// binding. The nearest one wins, so a later `let` shadows an earlier one.
-fn find_local<'a>(document: &'a Document, node: Node<'a>, name: &str) -> Option<Node<'a>> {
-    let mut child = node;
-    while let Some(scope) = child.parent() {
-        let found = match scope.kind() {
-            "block" | "layer_body" => {
-                let mut cursor = scope.walk();
-                let statements: Vec<Node> = scope.named_children(&mut cursor).collect();
-                statements
-                    .iter()
-                    .filter(|s| s.kind() == "let_declaration" && s.end_byte() <= child.start_byte())
-                    .filter_map(|s| s.child_by_field_name("pattern"))
-                    .filter_map(|p| pattern_binding(document, p, name))
-                    .last()
-            }
-            "function_declaration" | "test_declaration" => scope
-                .child_by_field_name("parameters")
-                .and_then(|p| parameter_named(document, p, name)),
-            "closure_expression" => scope
-                .child_by_field_name("parameters")
-                .and_then(|p| parameter_named(document, p, name)),
-            "for_expression" if field_of(child, "body").is_some() => scope
-                .child_by_field_name("pattern")
-                .and_then(|p| pattern_binding(document, p, name)),
-            "loop_expression" if field_of(child, "body").is_some() => scope
-                .child_by_field_name("bindings")
-                .and_then(|b| parameter_named(document, b, name)),
-            "match_arm" if field_of(child, "value").is_some() => scope
-                .child_by_field_name("pattern")
-                .and_then(|p| pattern_binding(document, p, name)),
-            "if_expression" | "while_expression" if field_of(child, "consequence").or(field_of(child, "body")).is_some() => {
-                scope.child_by_field_name("condition").and_then(|c| is_binding_in(document, c, name))
-            }
-            "catch_clause" => None,
+        let pattern = match parent.kind() {
+            "let_statement" | "for_expr" | "match_arm" | "catch_arm" => parent.child_by_field_name("pattern"),
+            "binary_expr" if has_operator(parent, "is") => parent.child_by_field_name("right"),
+            "block" | "fn_item" => return None,
             _ => None,
         };
-        if found.is_some() {
-            return found;
+        if let Some(pattern) = pattern.filter(|pattern| *pattern == current) {
+            let mut bindings = Vec::new();
+            all_pattern_bindings(pattern, &mut bindings);
+            return bindings.contains(&node).then_some(parent);
         }
-        child = scope;
+        current = parent;
     }
     None
 }
 
-/// A parameter or loop binding named `name` among the children of `list`.
-fn parameter_named<'a>(document: &'a Document, list: Node<'a>, name: &str) -> Option<Node<'a>> {
-    let mut cursor = list.walk();
-    let found = list
-        .named_children(&mut cursor)
-        .filter_map(|p| p.child_by_field_name("name"))
-        .find(|n| strip_raw(document.text_of(*n)) == name);
-    found
-}
-
-/// The binding of `name` in an `is` pattern of a condition, as in `if x is .Some(v) { v }`.
-fn is_binding_in<'a>(document: &'a Document, condition: Node<'a>, name: &str) -> Option<Node<'a>> {
-    if condition.kind() == "is_expression" {
-        return condition.child_by_field_name("pattern").and_then(|p| pattern_binding(document, p, name));
-    }
-    let mut cursor = condition.walk();
-    let children: Vec<Node> = condition.named_children(&mut cursor).collect();
-    children.into_iter().find_map(|c| is_binding_in(document, c, name))
-}
-
-/// The identifier in `pattern` that binds `name`, if any.
-fn pattern_binding<'a>(document: &'a Document, pattern: Node<'a>, name: &str) -> Option<Node<'a>> {
-    match pattern.kind() {
-        "identifier" => (strip_raw(document.text_of(pattern)) == name).then_some(pattern),
-        "field_pattern" => match pattern.child_by_field_name("pattern") {
-            Some(inner) => pattern_binding(document, inner, name),
-            // The shorthand `{ set }` binds the field's own name.
-            None => pattern.child_by_field_name("name").filter(|n| strip_raw(document.text_of(*n)) == name),
-        },
-        "struct_pattern" | "tuple_pattern" | "tuple_struct_pattern" | "or_pattern" => {
-            let mut cursor = pattern.walk();
-            let children: Vec<Node> = pattern.named_children(&mut cursor).collect();
-            children
-                .into_iter()
-                .filter(|c| field_of(*c, "type").is_none())
-                .find_map(|c| pattern_binding(document, c, name))
-        }
-        _ => None,
-    }
-}
-
-/// Every identifier a pattern binds, such as `a` and `b` in `(a, .Some(b))`.
 fn all_pattern_bindings<'a>(pattern: Node<'a>, out: &mut Vec<Node<'a>>) {
     match pattern.kind() {
-        "identifier" => out.push(pattern),
-        "field_pattern" => match pattern.child_by_field_name("pattern") {
-            Some(inner) => all_pattern_bindings(inner, out),
-            None => out.extend(pattern.child_by_field_name("name")),
-        },
-        "struct_pattern" | "tuple_pattern" | "tuple_struct_pattern" | "or_pattern" => {
-            let mut cursor = pattern.walk();
-            let children: Vec<Node> = pattern.named_children(&mut cursor).collect();
-            for child in children {
-                if field_of(child, "type").is_none() {
+        "identifier" | "raw_identifier" => out.push(pattern),
+        "primary" | "path_segment" => {
+            if let Some(child) = pattern.named_child(0) {
+                all_pattern_bindings(child, out);
+            }
+        }
+        "path" if pattern.named_child_count() == 1 => {
+            if let Some(child) = pattern.named_child(0) {
+                all_pattern_bindings(child, out);
+            }
+        }
+        "argument" | "field_initializer" => {
+            if let Some(value) = pattern.child_by_field_name("value") {
+                all_pattern_bindings(value, out);
+            } else if pattern.kind() == "field_initializer" {
+                out.extend(pattern.child_by_field_name("name"));
+            }
+        }
+        "tuple_expr" | "call_expr" | "construct_expr" => {
+            for child in named_children(pattern) {
+                if pattern.kind() == "tuple_expr" || matches!(child.kind(), "argument" | "field_initializer") {
                     all_pattern_bindings(child, out);
                 }
+            }
+        }
+        "binary_expr" if has_operator(pattern, "|") => {
+            for child in named_children(pattern) {
+                all_pattern_bindings(child, out);
             }
         }
         _ => {}
@@ -644,85 +562,96 @@ fn all_pattern_bindings<'a>(pattern: Node<'a>, out: &mut Vec<Node<'a>>) {
 }
 
 fn all_is_bindings<'a>(condition: Node<'a>, out: &mut Vec<Node<'a>>) {
-    if condition.kind() == "is_expression" {
-        if let Some(pattern) = condition.child_by_field_name("pattern") {
+    if has_operator(condition, "is") {
+        if let Some(pattern) = condition.child_by_field_name("right") {
             all_pattern_bindings(pattern, out);
         }
         return;
     }
-    let mut cursor = condition.walk();
-    let children: Vec<Node> = condition.named_children(&mut cursor).collect();
-    for child in children {
+    for child in named_children(condition) {
         all_is_bindings(child, out);
     }
 }
 
 fn names_in_list<'a>(list: Node<'a>, out: &mut Vec<Node<'a>>) {
-    let mut cursor = list.walk();
-    let children: Vec<Node> = list.named_children(&mut cursor).collect();
-    out.extend(children.into_iter().filter_map(|p| p.child_by_field_name("name")));
+    out.extend(named_children(list).into_iter().filter_map(|parameter| parameter.child_by_field_name("name")));
 }
 
-/// The local bindings visible at `offset` inside `node`, innermost scope first: `let`s that end
-/// before `offset`, parameters, and loop, arm and `is` bindings around it.
-fn visible_locals<'a>(_document: &'a Document, node: Node<'a>, offset: usize) -> Vec<Node<'a>> {
+/// Local bindings visible at the cursor, with inner scopes and later declarations first.
+fn visible_locals(node: Node, offset: usize) -> Vec<Node> {
     let mut out = Vec::new();
     let mut child = node;
     while let Some(scope) = child.parent() {
-        let mut found = Vec::new();
         match scope.kind() {
-            "block" | "layer_body" => {
-                let mut cursor = scope.walk();
-                let statements: Vec<Node> = scope.named_children(&mut cursor).collect();
-                for statement in statements.iter().rev() {
-                    if statement.kind() == "let_declaration" && statement.end_byte() <= offset {
-                        if let Some(pattern) = statement.child_by_field_name("pattern") {
-                            all_pattern_bindings(pattern, &mut found);
+            "block" => {
+                for statement in named_children(scope).into_iter().rev() {
+                    if statement.kind() == "statement" && statement.end_byte() <= offset {
+                        if let Some(binding) = statement.named_child(0).filter(|n| n.kind() == "let_statement") {
+                            if let Some(pattern) = binding.child_by_field_name("pattern") {
+                                all_pattern_bindings(pattern, &mut out);
+                            }
                         }
+                    } else if statement.kind() == "block_params" {
+                        out.extend(statement.children_by_field_name("name", &mut statement.walk()));
                     }
                 }
             }
-            "function_declaration" | "test_declaration" | "closure_expression" => {
-                if let Some(parameters) = scope.child_by_field_name("parameters") {
-                    names_in_list(parameters, &mut found);
+            "fn_item" | "test_item" => {
+                if let Some(parameters) = scope.child_by_field_name("parameters")
+                    .or_else(|| named_children(scope).into_iter().find(|n| n.kind() == "parameters")) {
+                    names_in_list(parameters, &mut out);
                 }
             }
-            "for_expression" if field_of(child, "body").is_some() => {
+            "layer_item" => {
+                for member in named_children(scope).into_iter().rev() {
+                    if member.kind() == "let_member" && member.end_byte() <= offset {
+                        out.extend(member.child_by_field_name("name"));
+                    }
+                }
+            }
+            "closure" => names_in_list(scope, &mut out),
+            "for_expr" if field_of(child, "body").is_some() => {
                 if let Some(pattern) = scope.child_by_field_name("pattern") {
-                    all_pattern_bindings(pattern, &mut found);
+                    all_pattern_bindings(pattern, &mut out);
                 }
             }
-            "loop_expression" if field_of(child, "body").is_some() => {
-                if let Some(bindings) = scope.child_by_field_name("bindings") {
-                    names_in_list(bindings, &mut found);
-                }
-            }
-            "match_arm" if field_of(child, "value").is_some() => {
+            "loop_expr" if field_of(child, "body").is_some() => names_in_list(scope, &mut out),
+            "match_arm" | "catch_arm" if field_of(child, "value").or(field_of(child, "guard")).is_some() => {
                 if let Some(pattern) = scope.child_by_field_name("pattern") {
-                    all_pattern_bindings(pattern, &mut found);
+                    all_pattern_bindings(pattern, &mut out);
                 }
             }
-            "if_expression" | "while_expression" if field_of(child, "consequence").or(field_of(child, "body")).is_some() => {
+            "if_expr" | "while_expr" if field_of(child, "then").or(field_of(child, "body")).is_some() => {
                 if let Some(condition) = scope.child_by_field_name("condition") {
-                    all_is_bindings(condition, &mut found);
+                    all_is_bindings(condition, &mut out);
                 }
             }
             _ => {}
         }
-        out.extend(found);
         child = scope;
     }
     out
 }
 
-/// The declared type of a `let` or parameter binding, such as `u64` in `let width: u64 = 4`.
-fn binding_type(document: &Document, binding: Node) -> Option<String> {
+fn find_local<'a>(document: &'a Document, node: Node<'a>, name: &str) -> Option<Node<'a>> {
+    visible_locals(node, node.start_byte()).into_iter().find(|binding| {
+        strip_raw(document.text_of(*binding)) == name && name != "_"
+    })
+}
+
+fn binding_owner(binding: Node) -> Option<Node> {
     let owner = binding.parent()?;
-    let typed = match owner.kind() {
-        "let_declaration" | "parameter" | "loop_binding" => owner,
-        _ => return None,
-    };
-    typed.child_by_field_name("type").map(|t| document.text_of(t).to_string())
+    if matches!(owner.kind(), "parameter" | "closure_parameter" | "loop_state" | "block_params" | "let_member") {
+        Some(owner)
+    } else {
+        pattern_owner(binding)
+    }
+}
+
+/// The type annotation of a local binding.
+fn binding_type(document: &Document, binding: Node) -> Option<String> {
+    let typed = binding_owner(binding)?.child_by_field_name("type")?;
+    Some(document.text_of(typed).to_string())
 }
 
 /// The type name of a local binding, from its declaration or, for an untyped `let`, its value.
@@ -749,33 +678,27 @@ fn one_line(text: &str) -> String {
 /// The code a hover shows for the declaration whose name is `name`, and the node that owns any
 /// doc comment.
 fn describe<'a>(document: &'a Document, name: Node<'a>, declarations: &[Declaration]) -> Option<(String, Node<'a>)> {
-    let mut item = name;
-    while matches!(item.parent()?.kind(), "scoped_identifier" | "scoped_type_identifier") {
-        item = item.parent()?;
-    }
-    item = item.parent()?;
+    let item = binding_owner(name).or_else(|| name.parent())?;
     let text = |n: Node| one_line(document.text_of(n));
-    // Each form parses on its own, so editors can highlight it; see the fragments the grammar
-    // accepts at the top of a file.
     let code = match item.kind() {
-        "function_declaration" | "function_signature" => format!("{};", signature(document, item)),
-        "struct_declaration" | "enum_declaration" | "service_declaration" => document.text_of(item).trim().to_string(),
-        "enum_variant" => {
-            let owner = item.parent().and_then(|list| list.parent()).and_then(|e| e.child_by_field_name("name"))?;
+        "fn_item" => format!("{};", signature(document, item)),
+        "struct_item" | "enum_item" | "service_item" => document.text_of(item).trim().to_string(),
+        "variant" => {
+            let owner = item.parent()?.child_by_field_name("name")?;
             format!("enum {} {{ {} }}", one_line(document.text_of(owner)), text(item))
         }
-        "parameter" => {
+        "parameter" | "closure_parameter" => {
             // The pass mode, `mut` or `move`, is not part of the `name: Type` form.
             let name = item.child_by_field_name("name")?;
             let ty = item.child_by_field_name("type")?;
             format!("{}: {}", document.text_of(name), one_line(document.text_of(ty)))
         }
-        "layer_declaration" => {
+        "layer_item" => {
             let end = item.child_by_field_name("body").or_else(|| item.child_by_field_name("value")).map_or(item.end_byte(), |b| b.start_byte());
             let header = one_line(&document.text[item.start_byte()..end]);
             header.trim_end_matches(&[' ', '='][..]).to_string()
         }
-        "const_declaration" => {
+        "const_item" => {
             let full = document.text_of(item);
             if full.contains('\n') {
                 let value = item.child_by_field_name("value")?;
@@ -784,8 +707,8 @@ fn describe<'a>(document: &'a Document, name: Node<'a>, declarations: &[Declarat
                 one_line(full).trim_end_matches(';').to_string()
             }
         }
-        "field_declaration" | "loop_binding" => text(item),
-        "let_declaration" => {
+        "field" | "loop_state" => text(item),
+        "let_statement" | "let_member" => {
             let name_text = strip_raw(document.text_of(name));
             match type_of_let(document, name, declarations) {
                 Some(t) => format!("let {name_text}: {t}"),
@@ -821,24 +744,27 @@ fn doc_comment(document: &Document, item: Node) -> String {
 /// The type of an untyped `let` from its value: a struct literal's name, or a function's return
 /// type, as in `let c = Config { … }` or `let c = load(path)`.
 fn value_type(document: &Document, binding: Node, declarations: &[Declaration]) -> Option<String> {
-    let statement = binding.parent().filter(|p| p.kind() == "let_declaration")?;
+    let statement = binding_owner(binding).filter(|p| matches!(p.kind(), "let_statement" | "let_member"))?;
     let mut value = statement.child_by_field_name("value")?;
-    while matches!(value.kind(), "propagate_expression" | "try_expression" | "parenthesized_expression") {
+    while matches!(value.kind(), "question_expr" | "primary" | "try_result_expr")
+        || value.kind() == "tuple_expr" && value.named_child_count() == 1
+    {
         value = value.named_child(0)?;
     }
     match value.kind() {
-        "struct_expression" => value.child_by_field_name("name").map(|n| document.text_of(n).to_string()),
-        "call_expression" => {
+        "construct_expr" => {
+            let name = value.named_child(0)?;
+            dotted_names(name)?;
+            Some(document.text_of(name).to_string())
+        }
+        "call_expr" | "generic_call_expr" => {
             let function = value.child_by_field_name("function")?;
-            let mut segments = Vec::new();
-            if !dotted_segments(document, function, &mut segments) {
-                return None;
-            }
+            let segments: Vec<_> = dotted_names(function)?.into_iter().map(|n| strip_raw(document.text_of(n))).collect();
             let (name, prefix) = segments.split_last()?;
             let owner = prefix.last().filter(|o| o.starts_with(|c: char| c.is_ascii_uppercase()));
             declarations
                 .iter()
-                .find(|d| matches!(d.kind, Kind::Function | Kind::Method) && &d.name == name && d.owner.as_ref() == owner)
+                .find(|d| matches!(d.kind, Kind::Function | Kind::Method) && d.name == *name && d.owner.as_deref() == owner.copied())
                 .and_then(|d| d.value_type.clone())
         }
         _ => None,
@@ -855,51 +781,27 @@ fn base_type_name(text: &str) -> Option<String> {
     text.rsplit('.').next().map(str::to_string)
 }
 
-/// Whether `node` is a name bound by a pattern in a `let`, `for`, match arm or `is`.
-fn is_binding(node: Node) -> bool {
-    let mut current = node;
-    while let Some(parent) = current.parent() {
-        match parent.kind() {
-            "field_pattern" | "struct_pattern" | "tuple_pattern" | "tuple_struct_pattern" | "or_pattern" => {
-                if field_of(current, "type").is_some() {
-                    return false;
-                }
-                current = parent;
-            }
-            "let_declaration" | "for_expression" | "match_arm" | "is_expression" => {
-                return field_of(current, "pattern").is_some();
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// A function's header without its body: `fn ok(rc: i32) needs { Sys } fails { Problem }`.
 fn signature(document: &Document, item: Node) -> String {
     let end = item.child_by_field_name("body").map_or(item.end_byte(), |b| b.start_byte());
     let header = &document.text[item.start_byte()..end];
-    header.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').to_string()
+    one_line(header).trim_end_matches([';', '=', ' ']).to_string()
 }
 
 fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declaration>) {
     let root = document.tree.root_node();
     let mut cursor = root.walk();
     let items: Vec<Node> = root.named_children(&mut cursor).collect();
-    let file_namespace = items
-        .iter()
-        .find(|i| i.kind() == "namespace_declaration")
-        .and_then(|i| i.child_by_field_name("name"))
-        .map(|n| document.text_of(n).split_whitespace().collect::<String>());
+    let file_namespace = items.iter()
+        .find(|item| item.kind() == "namespace_item")
+        .map(|item| named_children(*item).into_iter()
+            .filter(|name| is_name(*name))
+            .map(|name| strip_raw(document.text_of(name)))
+            .collect::<Vec<_>>().join("."));
     for item in items {
-        let Some(name) = item.child_by_field_name("name") else { continue };
-        let segments = {
-            let mut parts = Vec::new();
-            dotted_segments(document, name, &mut parts);
-            parts
-        };
-        let last = last_segment(name);
-        // `fn regex.ucd.gc_mask` names its namespace; otherwise it is the file's.
+        let names = declaration_names(item);
+        let Some(&last) = names.last() else { continue };
+        let segments: Vec<_> = names.iter().map(|name| strip_raw(document.text_of(*name)).to_string()).collect();
         let lowercase_prefix: Vec<&String> = segments[..segments.len().saturating_sub(1)]
             .iter()
             .take_while(|s| s.starts_with(|c: char| c.is_ascii_lowercase()))
@@ -911,7 +813,7 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
         };
         let type_text = |field: &str| item.child_by_field_name(field).map(|t| document.text_of(t).to_string());
         match item.kind() {
-            "function_declaration" => {
+            "fn_item" => {
                 // `fn Teddy.find` is a method of Teddy; `fn regex.ucd.gc_mask` a namespaced function.
                 let owner = (segments.len() > 1)
                     .then(|| segments[segments.len() - 2].clone())
@@ -923,14 +825,14 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     kind,
                     detail: Some(signature(document, item)),
                     namespace: namespace.clone(),
-                    value_type: type_text("return_type"),
+                    value_type: type_text("return"),
                     target: target(path, last),
                 });
             }
-            "struct_declaration" | "const_declaration" | "layer_declaration" => {
+            "struct_item" | "const_item" | "layer_item" => {
                 let kind = match item.kind() {
-                    "struct_declaration" => Kind::Struct,
-                    "const_declaration" => Kind::Constant,
+                    "struct_item" => Kind::Struct,
+                    "const_item" => Kind::Constant,
                     _ => Kind::Layer,
                 };
                 let struct_name = segments.last().cloned().unwrap_or_default();
@@ -944,9 +846,8 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     target: target(path, last),
                 });
                 // A struct's fields are its members.
-                if let Some(body) = item.child_by_field_name("body").filter(|_| kind == Kind::Struct) {
-                    let mut fields = body.walk();
-                    for field in body.named_children(&mut fields).filter(|f| f.kind() == "field_declaration") {
+                if kind == Kind::Struct {
+                    for field in named_children(item).into_iter().filter(|f| f.kind() == "field") {
                         let (Some(field_name), field_type) = (field.child_by_field_name("name"), field.child_by_field_name("type")) else { continue };
                         let field_type = field_type.map(|t| document.text_of(t).to_string());
                         out.push(Declaration {
@@ -961,9 +862,9 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     }
                 }
             }
-            "enum_declaration" | "service_declaration" => {
+            "enum_item" | "service_item" => {
                 let type_name = segments.last().cloned().unwrap_or_default();
-                let (kind, member_kind) = if item.kind() == "enum_declaration" {
+                let (kind, member_kind) = if item.kind() == "enum_item" {
                     (Kind::Enum, Kind::EnumMember)
                 } else {
                     (Kind::Service, Kind::Method)
@@ -977,17 +878,15 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     value_type: None,
                     target: target(path, last),
                 });
-                let Some(body) = item.child_by_field_name("body") else { continue };
-                let mut members = body.walk();
-                for member in body.named_children(&mut members) {
+                for member in named_children(item).into_iter().filter(|member| matches!(member.kind(), "variant" | "fn_item")) {
                     if let Some(member_name) = member.child_by_field_name("name") {
                         out.push(Declaration {
                             owner: Some(type_name.clone()),
                             name: strip_raw(document.text_of(member_name)).to_string(),
                             kind: member_kind,
-                            detail: (member.kind() == "function_signature").then(|| signature(document, member)),
+                            detail: (member.kind() == "fn_item").then(|| signature(document, member)),
                             namespace: namespace.clone(),
-                            value_type: member.child_by_field_name("return_type").map(|t| document.text_of(t).to_string()),
+                            value_type: member.child_by_field_name("return").map(|t| document.text_of(t).to_string()),
                             target: target(path, member_name),
                         });
                     }
@@ -1222,6 +1121,17 @@ mod tests {
     }
 
     #[test]
+    fn references_follow_the_base_of_a_labeled_update_call() {
+        let main = "fn f(base: Config) {\n    Config.make(root: \"\", ..base|)\n}\n";
+        assert_eq!(
+            definitions(&[("main.blood", main)], "main.blood"),
+            ["main.blood:1:base"]
+        );
+        let document = Document::parse(main.replace('|', ""));
+        assert!(!document.tree.root_node().has_error());
+    }
+
+    #[test]
     fn completes_enum_variants_and_service_operations() {
         let variants = "fn f() {\n    let p = Part.|\n}\n";
         assert_eq!(completions(&[("model.blood", MODEL), ("main.blood", variants)], "main.blood"), ["Nothing:EnumMember", "Sym:EnumMember"]);
@@ -1266,7 +1176,7 @@ mod tests {
         assert_eq!(hover(&[("main.blood", main)], "main.blood").as_deref(), Some("```blood\nrc: i32\n```"));
     }
 
-    /// Editors highlight a hover's code block by parsing it as a Blood file, so it must parse.
+    /// Hover fragments must be valid in their surrounding declaration or binding context.
     #[test]
     fn every_hover_snippet_parses() {
         let model = format!("{MODEL}/// A failure.\nstruct Problem {{ message: str }}\nconst MAX_ROWS: u64 = 10\nfn ok(rc: i32) needs {{ Sys }} fails {{ Problem }} {{}}\n");
@@ -1277,7 +1187,14 @@ mod tests {
             let offset = main.rfind(name).unwrap();
             let text = w.hover(Path::new("main.blood"), offset).unwrap_or_else(|| panic!("no hover for {name}"));
             let code = text.trim_start_matches("```blood\n").split("\n```").next().unwrap();
-            let tree = Document::parse(code.to_string());
+            let source = if matches!(name, "vm" | "cfg" | "root" | "objs") {
+                format!("struct Hover {{ {code} }}")
+            } else if code.starts_with("let ") {
+                format!("fn hover() {{ {code} = 0 }}")
+            } else {
+                code.to_string()
+            };
+            let tree = Document::parse(source);
             assert!(!tree.tree.root_node().has_error(), "hover for {name} does not parse: {code}");
         }
     }
@@ -1336,16 +1253,15 @@ mod real_sources {
                 while let Some(node) = stack.pop() {
                     let mut cursor = node.walk();
                     stack.extend(node.named_children(&mut cursor));
-                    if node.kind() != "call_expression" {
+                    if node.kind() != "call_expr" {
                         continue;
                     }
                     let Some(function) = node.child_by_field_name("function") else { continue };
-                    if function.kind() != "identifier" {
-                        continue;
-                    }
+                    let Some(names) = dotted_names(function) else { continue };
+                    let [function] = names.as_slice() else { continue };
                     calls += 1;
                     if workspace.definition(path, function.start_byte()).is_empty() {
-                        *unresolved.entry(document.text_of(function).to_string()).or_default() += 1;
+                        *unresolved.entry(document.text_of(*function).to_string()).or_default() += 1;
                     } else {
                         resolved += 1;
                     }

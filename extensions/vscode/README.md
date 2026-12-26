@@ -10,7 +10,7 @@ For `.blood` files, the extension provides:
 
 Basic syntax highlighting is available with either server or with no server
 running. The extension bundles Anomaly's
-[TextMate grammar from Blood v0.0.22](https://github.com/anomalyco/blood/tree/v0.0.22/editors/textmate)
+[TextMate grammar from Blood v0.0.23](https://github.com/anomalyco/blood/tree/v0.0.23/editors/textmate)
 under its [MIT license](syntaxes/LICENSE). When updating it, copy the upstream
 grammar and associated license together and update the version linked here.
 
@@ -49,7 +49,7 @@ VS Code's Extensions view: **…** → **Install from VSIX…**.
 ## Releases
 
 The extension's version matches the Blood release it bundles the grammar from
-and is tested with. Pushing a tag such as `vscode/v0.0.22`, matching the version in
+and is tested with. Pushing a tag such as `vscode/v0.0.23`, matching the version in
 `package.json`, runs `.github/workflows/vscode-release.yml`. It tests and
 packages the extension, publishes the package to the VS Code Marketplace as the
 `vscode-marketplace` deployment, through the publisher's Trusted Publishing
