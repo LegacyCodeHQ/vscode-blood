@@ -1,5 +1,7 @@
 # Blood extension recording
 
+[Watch the editor demo](blood-editor-demo.mp4) · [Test Explorer](test-explorer.png) · [Debugger](debugger.png)
+
 Use a local build so the recording shows the features on this branch. From
 the repository root, build the server and package the extension.
 
@@ -35,6 +37,5 @@ For a longer demo, add any of these shots:
   program**, show the call stack at the breakpoint, then step once.
 
 Keep the first four shots short enough to understand at the store page's
-display size. Once recorded, place the finished GIF under
-`extensions/vscode/images/` and link it near the top of the extension
-README.
+display size. The extension README embeds the listing GIF from
+`extensions/vscode/images/blood-editor-demo.gif`.
