@@ -1,4 +1,4 @@
-import { relative } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { CancellationToken, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfileKind, TestRunRequest, Uri, tests, window, workspace } from "vscode";
 import { bloodExecutable, projectRoots, runBlood } from "./toolchain";
 
@@ -66,7 +66,9 @@ export function registerTesting(): Disposable {
     const nextCases = new Map<string, Case>();
     const projects: TestItem[] = [];
     for (const root of roots) {
-      const project = controller.createTestItem(root.toString(), workspace.asRelativePath(root, true) || root.fsPath, root);
+      const relativePath = workspace.asRelativePath(root, true);
+      const label = !relativePath || isAbsolute(relativePath) ? basename(root.fsPath) : relativePath;
+      const project = controller.createTestItem(root.toString(), label, root);
       projects.push(project);
       const compiler = bloodExecutable(root);
       if (!compiler) {
