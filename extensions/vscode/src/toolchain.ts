@@ -1,0 +1,42 @@
+import { execFile } from "node:child_process";
+import { dirname } from "node:path";
+import { Uri, workspace } from "vscode";
+import { findOnPath } from "./server";
+
+const EXCLUDED = "**/{.git,.blood,node_modules,target}/**";
+
+export function bloodExecutable(resource?: Uri): string | undefined {
+  const settings = workspace.getConfiguration("blood", resource);
+  return settings.get<string>("compiler.path")
+    || (settings.get("server.backend") === "compiler" ? settings.get<string>("server.path") : undefined)
+    || process.env.BLOOD_COMPILER
+    || findOnPath(process.env.PATH, process.platform, "blood");
+}
+
+export async function projectRoots(): Promise<Uri[]> {
+  const manifests = (await workspace.findFiles("**/{workspace,package}.blood", EXCLUDED))
+    .filter(uri => uri.scheme === "file");
+  const workspaces = manifests.filter(uri => uri.path.endsWith("/workspace.blood"))
+    .map(uri => dirname(uri.fsPath));
+  return [...new Set(manifests.map(uri => dirname(uri.fsPath)).filter(folder =>
+    !workspaces.some(parent => folder !== parent && Uri.file(folder).path.startsWith(Uri.file(parent).path + "/"))))]
+    .map(folder => Uri.file(folder));
+}
+
+export async function bloodProject(resource: Uri): Promise<Uri | undefined> {
+  return (await projectRoots()).filter(root => resource.path.startsWith(root.path + "/"))
+    .sort((a, b) => b.path.length - a.path.length)[0];
+}
+
+export function runBlood(executable: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(executable, args, { cwd, signal, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      // The compiler reports test failures and lint findings as JSON with a nonzero exit code.
+      if (!error || (typeof error.code === "number" && stdout.trim())) {
+        resolve(stdout);
+      } else {
+        reject(new Error(stderr.trim() || error.message));
+      }
+    });
+  });
+}

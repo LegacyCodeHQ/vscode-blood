@@ -38,6 +38,14 @@ servers of other versions. The version is `SERVER_VERSION` in `src/server.ts`;
 `bun run sync-server-version` sets it from `blood-language-server/Cargo.toml`,
 and `bun run test` fails when the two differ.
 
+## Testing
+
+Open a Blood project and use the **Testing** view or gutter icons to run
+individual tests, files, or the project suite. The extension runs the
+compiler on saved sources. Select **Replay Blood failure** to rerun a failed
+case when Blood returned a replay token. Set `blood.compiler.path` if Blood
+is installed somewhere outside PATH.
+
 ## Development
 
 ```sh

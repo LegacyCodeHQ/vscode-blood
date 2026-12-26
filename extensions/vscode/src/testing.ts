@@ -1,0 +1,177 @@
+import { relative } from "node:path";
+import { CancellationToken, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfileKind, TestRunRequest, Uri, tests, window, workspace } from "vscode";
+import { bloodExecutable, projectRoots, runBlood } from "./toolchain";
+
+interface TestEntry {
+  name: string;
+  file: string;
+}
+
+interface Choice {
+  name: string;
+  refusal?: string;
+  observation?: { stop: string; detail?: string; stdout?: string; stderr?: string; rerun?: string };
+}
+
+interface TestReport {
+  choices?: Choice[];
+  message?: string;
+}
+
+interface Case {
+  root: Uri;
+  name: string;
+  item: TestItem;
+  token?: string;
+}
+
+function selectedCases(request: TestRunRequest, cases: Iterable<Case>): Case[] {
+  const includes = (items: readonly TestItem[], item: TestItem): boolean =>
+    items.includes(item) || (item.parent !== undefined && includes(items, item.parent));
+  return [...cases].filter(({ item }) =>
+    (!request.include || includes(request.include, item)) && !includes(request.exclude ?? [], item));
+}
+
+function reportCase(run: TestRun, test: Case, choice?: Choice): void {
+  const observation = choice?.observation;
+  test.token = observation?.rerun?.match(/\bbt1_[a-zA-Z0-9_-]+\b/)?.[0];
+  for (const text of [observation?.stdout, observation?.stderr, observation?.rerun]) {
+    if (text) run.appendOutput(text.replace(/\r?\n/g, "\r\n") + "\r\n", undefined, test.item);
+  }
+  if (observation?.stop === "Complete") {
+    run.passed(test.item);
+  } else {
+    const message = new TestMessage(observation?.detail || choice?.refusal || observation?.stop || "Blood did not report a result for this test.");
+    if (test.item.uri && test.item.range) message.location = new Location(test.item.uri, test.item.range);
+    run.failed(test.item, message);
+  }
+}
+
+export function registerTesting(): Disposable {
+  const controller = tests.createTestController("blood", "Blood");
+  const cases = new Map<string, Case>();
+  let discovery: Promise<void> | undefined;
+
+  async function refresh(): Promise<void> {
+    if (!workspace.isTrusted) return;
+    const roots = await projectRoots();
+    const nextCases = new Map<string, Case>();
+    const projects: TestItem[] = [];
+    for (const root of roots) {
+      const project = controller.createTestItem(root.toString(), workspace.asRelativePath(root, true) || root.fsPath, root);
+      projects.push(project);
+      const compiler = bloodExecutable(root);
+      if (!compiler) {
+        project.error = "Set blood.compiler.path or install Blood on PATH to discover tests.";
+        continue;
+      }
+      try {
+        const entries = JSON.parse(await runBlood(compiler, ["map", "--kind", "test", "--all", "--json"], root.fsPath)) as TestEntry[];
+        if (!Array.isArray(entries)) throw new Error("Blood did not return a test list.");
+        const files = new Map<string, { item: TestItem; source: string }>();
+        for (const entry of entries) {
+          if (typeof entry.name !== "string" || typeof entry.file !== "string") continue;
+          const uri = Uri.joinPath(root, entry.file);
+          if (!uri.path.startsWith(root.path + "/")) continue;
+          let file = files.get(entry.file);
+          if (!file) {
+            const item = controller.createTestItem(uri.toString(), entry.file, uri);
+            const source = await workspace.fs.readFile(uri).then(bytes => Buffer.from(bytes).toString(), () => "");
+            files.set(entry.file, file = { item, source });
+            project.children.add(item);
+          }
+          const id = JSON.stringify([root.toString(), entry.name]);
+          const item = controller.createTestItem(id, entry.name, uri);
+          // The compiler identifies the declaration and file. Use its quoted name to add a gutter range.
+          const declaration = [...file.source.matchAll(/^\s*(?:test|prop)\s+"((?:[^"\\\r\n]|\\.)*)"/gm)]
+            .find(match => entry.name.endsWith("." + match[1]) || entry.name === match[1]);
+          if (declaration?.index !== undefined) {
+            const offset = declaration.index + declaration[0].search(/\S/);
+            const line = file.source.slice(0, offset).split("\n").length - 1;
+            item.range = new Range(line, 0, line, 0);
+          }
+          nextCases.set(id, { root, name: entry.name, item, token: cases.get(id)?.token });
+          file.item.children.add(item);
+        }
+      } catch (error) {
+        project.error = String(error);
+      }
+    }
+    cases.clear();
+    for (const test of nextCases.values()) cases.set(test.item.id, test);
+    controller.items.replace(projects);
+  }
+
+  function discover(): Promise<void> {
+    return discovery ??= refresh().finally(() => { discovery = undefined; });
+  }
+
+  controller.resolveHandler = item => item ? undefined : discover();
+  controller.refreshHandler = discover;
+
+  async function runTests(request: TestRunRequest, cancellation: CancellationToken, replay: boolean): Promise<void> {
+    const run = controller.createTestRun(request);
+    const abort = new AbortController();
+    const listener = cancellation.onCancellationRequested(() => abort.abort());
+    if (cancellation.isCancellationRequested) abort.abort();
+    try {
+      if (!workspace.isTrusted) return;
+      if (!cases.size && !request.include) await discover();
+      const selected = selectedCases(request, cases.values());
+      if (!selected.length) return;
+      if (!await workspace.saveAll()) {
+        for (const test of selected) run.errored(test.item, new TestMessage("Save Blood sources before running tests."));
+        return;
+      }
+      const groups = new Map<string, Case[]>();
+      for (const test of selected) {
+        run.enqueued(test.item);
+        const key = replay ? test.item.id : test.root.toString();
+        const group = groups.get(key) ?? [];
+        group.push(test);
+        groups.set(key, group);
+      }
+      for (const group of groups.values()) {
+        const { root, token } = group[0];
+        if (abort.signal.aborted || (replay && !token)) {
+          for (const test of group) run.skipped(test.item);
+          continue;
+        }
+        const compiler = bloodExecutable(root);
+        if (!compiler) {
+          for (const test of group) run.errored(test.item, new TestMessage("Blood compiler not found."));
+          continue;
+        }
+        for (const test of group) run.started(test.item);
+        try {
+          const args = replay ? ["--replay", token!] : ["--exact", ...group.flatMap(test => ["-k", test.name])];
+          const report = JSON.parse(await runBlood(compiler, ["test", "--json", ...args], root.fsPath, abort.signal)) as TestReport;
+          if (!report.choices) throw new Error(report.message || "Blood did not return test results.");
+          const choices = new Map(report.choices.map(choice => [choice.name, choice]));
+          for (const test of group) reportCase(run, test, choices.get(test.name));
+        } catch (error) {
+          for (const test of group) {
+            if (abort.signal.aborted) run.skipped(test.item);
+            else run.errored(test.item, new TestMessage(String(error)));
+          }
+        }
+      }
+    } finally {
+      listener.dispose();
+      run.end();
+    }
+  }
+
+  controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) => runTests(request, token, false), true);
+  controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, true));
+  const watcher = workspace.createFileSystemWatcher("**/*.blood");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const schedule = () => {
+    // After the explorer has been opened, keep its view in sync with saved sources.
+    if (!controller.items.size) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => void discover().catch(error => window.showWarningMessage(String(error))), 350);
+  };
+  return Disposable.from(controller, watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
+    watcher.onDidDelete(schedule), workspace.onDidChangeWorkspaceFolders(schedule), { dispose: () => clearTimeout(timer) });
+}

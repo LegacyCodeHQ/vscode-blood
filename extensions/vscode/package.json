@@ -23,6 +23,7 @@
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": ["workspaceContains:**/workspace.blood", "workspaceContains:**/package.blood"],
   "main": "./dist/extension.js",
   "contributes": {
     "languages": [
@@ -51,6 +52,11 @@
     "configuration": {
       "title": "Blood",
       "properties": {
+        "blood.compiler.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path to the Blood compiler used by editor tools. Leave empty to use the compiler backend configuration, BLOOD_COMPILER, or PATH."
+        },
         "blood.server.backend": {
           "type": "string",
           "enum": ["standalone", "compiler"],
