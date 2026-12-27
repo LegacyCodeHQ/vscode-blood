@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,8 @@ pub const HOLE: &str = "blood_lsp_type_probe";
 
 /// Ask Blood for the type of an expression in a private copy. The caller runs
 /// this off the LSP thread because even a small project may need a cold check.
-pub fn infer(executable: &OsStr, root: &Path, documents: Vec<(PathBuf, String)>) -> Option<String> {
-    let temporary = crate::stage_workspace(root, documents).ok()?;
+pub fn infer(executable: &OsStr, root: &Path, snapshot: crate::analysis::WorkspaceSnapshot) -> Option<String> {
+    let temporary = crate::stage_workspace(root, snapshot.documents()).ok()?;
     let output = temporary.0.join("probe.json");
     let mut child = Command::new(executable)
         .arg("--db").arg(temporary.0.join("compiler-db"))

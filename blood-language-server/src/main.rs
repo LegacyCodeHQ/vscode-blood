@@ -238,7 +238,7 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                             let path = path_of(uri)?;
                             let document = workspace.document(&path)?;
                             let invoked = params.context.trigger_kind == Some(CodeActionTriggerKind::INVOKED);
-                            let mut actions = effect_fix::actions(document, batch, params);
+                            let mut actions = effect_fix::actions(&document, batch, params);
                             if let Some(executable) = compiler_executable.as_deref().filter(|_| invoked && confirm_edits) {
                                 let propagated: Vec<_> = actions.iter().filter_map(|action| {
                                     let diagnostic = action.diagnostics.as_ref()?.first()?;
@@ -273,15 +273,14 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                         && let Some(root) = workspace.validation_root(&probe.binding.path)
                     {
                         let root = root.to_path_buf();
-                        let documents = workspace.documents_with_edits(&probe.edits).into_iter()
-                            .filter(|(path, _)| path.starts_with(&root)).collect();
+                        let snapshot = workspace.snapshot(&root, &probe.edits);
                         pending_probe = Some(PendingTypeProbe {
                             revision: workspace_revision, binding: probe.binding, request, fallback: response,
                         });
                         let executable = executable.clone();
                         let output = probe_output.clone();
                         std::thread::spawn(move || {
-                            let _ = output.send(type_probe::infer(&executable, &root, documents));
+                            let _ = output.send(type_probe::infer(&executable, &root, snapshot));
                         });
                         continue;
                     }
@@ -350,7 +349,7 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
         SemanticTokensFullRequest::METHOD => {
             let result = serde_json::from_value::<SemanticTokensParams>(request.params).ok().and_then(|params| {
                 let document = workspace.document(&path_of(&params.text_document.uri)?)?;
-                Some(SemanticTokensResult::Tokens(SemanticTokens { result_id: None, data: colors.tokens(document) }))
+                Some(SemanticTokensResult::Tokens(SemanticTokens { result_id: None, data: colors.tokens(&document) }))
             });
             Response::new_ok(request.id, result)
         }
@@ -432,7 +431,7 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
                 .and_then(|params| {
                     let path = path_of(&params.text_document.uri)?;
                     let offset = workspace.document(&path)?.offset(params.position.line, params.position.character);
-                    location(workspace, &workspace.prepare_rename(&path, offset)?).map(|location| location.range)
+                    location(&workspace.prepare_rename(&path, offset)?).map(|location| location.range)
                 });
             Response::new_ok(request.id, result)
         }
@@ -456,8 +455,8 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
                 .ok()
                 .and_then(|params| path_of(&params.text_document.uri))
                 .map(|path| {
-                    workspace.document_declarations(&path).into_iter()
-                        .filter_map(|item| symbol(workspace, item))
+                    workspace.document_declarations(&path).iter()
+                        .filter_map(symbol)
                         .collect::<Vec<_>>()
                 });
             Response::new_ok(request.id, result)
@@ -473,7 +472,7 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
                 .ok()
                 .and_then(|params| path_of(&params.text_document.uri))
                 .and_then(|path| workspace.document(&path))
-                .map(folding::ranges);
+                .map(|document| folding::ranges(&document));
             Response::new_ok(request.id, result)
         }
         _ => {
@@ -492,7 +491,7 @@ fn definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<(Go
     };
     let offset = document.offset(position.position.line, position.position.character);
     let (targets, trait_origins) = workspace.definitions_with_trait_origins(&path, offset);
-    let locations: Vec<Location> = targets.iter().filter_map(|target| location(workspace, target)).collect();
+    let locations: Vec<Location> = targets.iter().filter_map(location).collect();
     eprintln!(
         "definition at {}:{}:{}: {} found",
         path.display(),
@@ -501,7 +500,7 @@ fn definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<(Go
         locations.len()
     );
     (!locations.is_empty()).then(|| {
-        let origins = trait_origins.into_iter().flatten().filter_map(|target| location(workspace, &target)).collect();
+        let origins = trait_origins.into_iter().flatten().filter_map(|target| location(&target)).collect();
         (GotoDefinitionResponse::Array(locations), origins)
     })
 }
@@ -513,7 +512,7 @@ fn type_definition(workspace: &Workspace, params: GotoDefinitionParams) -> Optio
     let offset = document.offset(position.position.line, position.position.character);
     let locations: Vec<Location> = workspace.type_definition(&path, offset)
         .into_iter()
-        .filter_map(|target| location(workspace, &target))
+        .filter_map(|target| location(&target))
         .collect();
     (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
 }
@@ -525,15 +524,14 @@ fn implementation(workspace: &Workspace, params: GotoDefinitionParams) -> Option
     let offset = document.offset(position.position.line, position.position.character);
     let locations: Vec<Location> = workspace.implementations(&path, offset)
         .into_iter()
-        .filter_map(|target| location(workspace, &target))
+        .filter_map(|target| location(&target))
         .collect();
     (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
 }
 
-fn location(workspace: &Workspace, target: &analysis::Target) -> Option<Location> {
-    let document = workspace.document(&target.path)?;
-    let (start_line, start_char) = document.position(target.start);
-    let (end_line, end_char) = document.position(target.end);
+fn location(target: &analysis::Target) -> Option<Location> {
+    let (start_line, start_char) = target.start_position;
+    let (end_line, end_char) = target.end_position;
     Some(Location::new(uri_of(&target.path)?, Range::new(Position::new(start_line, start_char), Position::new(end_line, end_char))))
 }
 
@@ -559,21 +557,21 @@ fn rename(workspace: &Workspace, params: RenameParams, versioned: bool, compiler
     let mut changes = HashMap::new();
     let mut versioned_changes = Vec::new();
     for (destination, planned) in by_file {
-        let document = workspace.document(&destination).ok_or("An affected file was closed.")?;
+        let version = workspace.open_version(&destination);
         if !workspace.can_edit_from(&path, &destination) {
             return Err("Rename would edit a file outside this workspace folder.");
         }
-        if document.version.is_none() && std::fs::read_to_string(destination).ok().as_ref() != Some(&document.text) {
+        if version.is_none() && !workspace.unchanged_on_disk(&destination) {
             return Err("An affected file changed on disk. Open it and retry the rename.");
         }
         let uri = uri_of(&planned[0].target.path).ok_or("An affected file has no file URI.")?;
         let edits: Vec<_> = planned.iter().map(|edit| {
-            let range = location(workspace, &edit.target).expect("verified rename location").range;
+            let range = location(&edit.target).expect("verified rename location").range;
             TextEdit::new(range, edit.replacement.clone())
         }).collect();
         if versioned {
             versioned_changes.push(TextDocumentEdit {
-                text_document: OptionalVersionedTextDocumentIdentifier { uri, version: document.version },
+                text_document: OptionalVersionedTextDocumentIdentifier { uri, version },
                 edits: edits.into_iter().map(OneOf::Left).collect(),
             });
         } else {
@@ -620,7 +618,10 @@ fn validate_rename(
     executable: &OsStr,
 ) -> Result<(), &'static str> {
     let root = workspace.validation_root(from).ok_or("Compiler validation requires a workspace folder.")?;
-    let temporary = stage_workspace(root, workspace.documents_with_edits(edits))?;
+    if edits.iter().any(|edit| !edit.target.path.starts_with(root)) {
+        return Err("Cannot validate a file outside this workspace folder.");
+    }
+    let temporary = stage_workspace(root, workspace.snapshot(root, edits).documents())?;
     let database = temporary.0.join("compiler-db");
     let output = Command::new(executable)
         .arg("--db").arg(database)
@@ -639,14 +640,15 @@ fn validate_rename(
 
 fn stage_workspace(
     root: &std::path::Path,
-    documents: impl IntoIterator<Item = (PathBuf, String)>,
+    documents: impl IntoIterator<Item = Result<(PathBuf, String), &'static str>>,
 ) -> Result<ValidationDirectory, &'static str> {
     let id = VALIDATION_ID.fetch_add(1, Ordering::Relaxed);
     let temporary = std::env::temp_dir().join(format!("blood-language-server-check-{}-{id}", std::process::id()));
     fs::create_dir(&temporary).map_err(|_| "Could not create a temporary workspace for compiler validation.")?;
     let temporary = ValidationDirectory(temporary);
     let mut staged_locks = HashSet::new();
-    for (path, text) in documents {
+    for document in documents {
+        let (path, text) = document?;
         let relative = path.strip_prefix(root).map_err(|_| "Cannot validate a file outside this workspace folder.")?;
         let destination = temporary.0.join(relative);
         if let Some(parent) = destination.parent() {
@@ -673,12 +675,12 @@ fn stage_workspace(
 fn workspace_symbols(workspace: &Workspace, query: &str) -> Vec<SymbolInformation> {
     let query = query.trim().to_lowercase();
     let matches = |name: &str| name.to_lowercase().contains(&query);
-    let mut symbols: Vec<_> = workspace.declarations().into_iter()
-        .filter_map(|item| symbol(workspace, item))
+    let mut symbols: Vec<_> = workspace.declarations().iter()
         .filter(|item| {
-            matches(&item.name) || item.container_name.as_ref()
+            matches(&item.name) || item.owner.as_ref().or(item.namespace.as_ref())
                 .is_some_and(|container| matches(&format!("{container}.{}", item.name)))
         })
+        .filter_map(symbol)
         .collect();
     symbols.sort_by(|a, b| {
         (&a.name, a.location.uri.as_str(), a.location.range.start)
@@ -689,7 +691,7 @@ fn workspace_symbols(workspace: &Workspace, query: &str) -> Vec<SymbolInformatio
 }
 
 #[allow(deprecated)] // SymbolInformation retains this field for older LSP clients.
-fn symbol(workspace: &Workspace, item: analysis::Declaration) -> Option<SymbolInformation> {
+fn symbol(item: &analysis::Declaration) -> Option<SymbolInformation> {
     let kind = match item.kind {
         analysis::Kind::Variable => SymbolKind::VARIABLE,
         analysis::Kind::Function => SymbolKind::FUNCTION,
@@ -704,12 +706,12 @@ fn symbol(workspace: &Workspace, item: analysis::Declaration) -> Option<SymbolIn
         analysis::Kind::Field => SymbolKind::FIELD,
     };
     Some(SymbolInformation {
-        name: item.name,
+        name: item.name.clone(),
         kind,
         tags: None,
         deprecated: None,
-        location: location(workspace, &item.target)?,
-        container_name: item.owner.or(item.namespace),
+        location: location(&item.target)?,
+        container_name: item.owner.clone().or_else(|| item.namespace.clone()),
     })
 }
 
@@ -721,7 +723,7 @@ fn references(workspace: &Workspace, params: ReferenceParams) -> Vec<Location> {
     let found: Vec<Location> = workspace
         .references(&path, offset, params.context.include_declaration)
         .iter()
-        .filter_map(|target| location(workspace, target))
+        .filter_map(location)
         .collect();
     eprintln!("references at {}:{}:{}: {} found", path.display(), position.position.line + 1, position.position.character + 1, found.len());
     found
@@ -737,7 +739,7 @@ fn highlights(workspace: &Workspace, params: DocumentHighlightParams) -> Vec<Doc
         .highlights(&path, offset)
         .into_iter()
         .filter_map(|target| {
-            let range = location(workspace, &target)?.range;
+            let range = location(&target)?.range;
             // The declaration is where the name is written; the rest read it.
             let kind = if declarations.contains(&target) { DocumentHighlightKind::WRITE } else { DocumentHighlightKind::READ };
             Some(DocumentHighlight { range, kind: Some(kind) })
@@ -959,6 +961,12 @@ exit 1
 
         fs::write(&validator, "#!/bin/sh\nexit 1\n").unwrap();
         assert!(validate_rename(&workspace, &main, &rename.edits, validator.as_os_str()).is_err());
+
+        fs::write(&main, "struct Changed {}\n").unwrap();
+        assert_eq!(
+            validate_rename(&workspace, &main, &rename.edits, validator.as_os_str()),
+            Err("An indexed Blood source changed on disk. Open it and retry."),
+        );
     }
 
     /// Drives the server in memory: initialize, open two files, ask for a definition, shut down.
