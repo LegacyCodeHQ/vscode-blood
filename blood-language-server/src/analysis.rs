@@ -4,9 +4,11 @@
 //! the package, so a workspace-wide index of declarations answers most lookups. Local names
 //! (parameters, `let` bindings, loop and pattern bindings) are resolved by walking up the tree.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -64,6 +66,17 @@ pub struct Target {
     pub path: PathBuf,
     pub start: usize,
     pub end: usize,
+    pub start_position: (u32, u32),
+    pub end_position: (u32, u32),
+}
+
+impl Target {
+    pub fn new(path: &Path, document: &Document, start: usize, end: usize) -> Self {
+        Self {
+            path: path.to_path_buf(), start, end,
+            start_position: document.position(start), end_position: document.position(end),
+        }
+    }
 }
 
 /// What a completion or declaration names.
@@ -153,42 +166,139 @@ pub(crate) struct Declaration {
     pub(crate) target: Target,
     /// Trait and operation declarations for a concrete method body.
     trait_origins: Option<Box<[Target; 2]>>,
+    concrete_trait_operation: bool,
 }
 
-#[derive(Default)]
+struct FileIndex {
+    declarations: Vec<Declaration>,
+    implementations: Vec<IndexedImpl>,
+    has_implementations: bool,
+    fingerprint: u64,
+}
+
+struct IndexedImpl {
+    receiver: String,
+    trait_path: String,
+    namespace: Option<String>,
+    methods: Vec<Declaration>,
+}
+
+fn fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub struct Workspace {
-    documents: HashMap<PathBuf, Document>,
+    open: HashMap<PathBuf, Arc<Document>>,
+    index: HashMap<PathBuf, FileIndex>,
+    declarations: OnceCell<Vec<Declaration>>,
     roots: Vec<PathBuf>,
+    read: Box<dyn Fn(&Path) -> Option<String>>,
+}
+
+enum UseScope<'a> {
+    Document,
+    Workspace,
+    Rename(&'a str),
 }
 
 impl Workspace {
     pub fn new() -> Workspace {
-        Workspace::default()
+        Workspace {
+            open: HashMap::new(), index: HashMap::new(), declarations: OnceCell::new(),
+            roots: Vec::new(), read: Box::new(|path| fs::read_to_string(path).ok()),
+        }
+    }
+
+    fn index(&mut self, path: &Path, document: &Document) {
+        let mut declarations = Vec::new();
+        collect_declarations(path, document, &mut declarations);
+        let items = named_children(document.tree.root_node());
+        let has_implementations = items.iter().any(|item| matches!(item.kind(), "impl_item" | "layer_item"));
+        let namespace = document_namespace(document);
+        let implementations = items.into_iter().filter(|item| item.kind() == "impl_item")
+            .filter_map(|item| index_impl(path, document, item, &namespace)).collect();
+        self.index.insert(path.to_path_buf(), FileIndex {
+            declarations, implementations, has_implementations, fingerprint: fingerprint(&document.text),
+        });
+        self.declarations.take();
     }
 
     pub fn set(&mut self, path: PathBuf, text: String) {
-        self.documents.insert(path, Document::parse(text));
+        self.open.remove(&path);
+        self.index(&path, &Document::parse(text));
     }
 
     pub fn set_open(&mut self, path: PathBuf, text: String, version: i32) {
         let mut document = Document::parse(text);
         document.version = Some(version);
-        self.documents.insert(path, document);
+        self.index(&path, &document);
+        self.open.insert(path, Arc::new(document));
     }
 
     pub fn close(&mut self, path: PathBuf) {
-        match fs::read_to_string(&path) {
-            Ok(text) => self.set(path, text),
-            Err(_) => { self.documents.remove(&path); }
+        self.open.remove(&path);
+        match (self.read)(&path) {
+            Some(text) => {
+                if !self.matches_index(&path, &text) {
+                    self.set(path, text);
+                }
+            }
+            None => {
+                self.index.remove(&path);
+                self.declarations.take();
+            }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.documents.len()
+        self.index.len()
     }
 
-    pub fn document(&self, path: &Path) -> Option<&Document> {
-        self.documents.get(path)
+    /// Closed documents are parsed only for the request that needs their tree.
+    pub fn document(&self, path: &Path) -> Option<Arc<Document>> {
+        if let Some(document) = self.open.get(path) {
+            return Some(Arc::clone(document));
+        }
+        let expected = self.index.get(path)?.fingerprint;
+        let text = (self.read)(path)?;
+        (fingerprint(&text) == expected).then(|| Arc::new(Document::parse(text)))
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.index.contains_key(path)
+    }
+
+    pub fn open_version(&self, path: &Path) -> Option<i32> {
+        self.open.get(path).and_then(|document| document.version)
+    }
+
+    /// Whether a closed file still holds the text it was indexed from.
+    pub fn unchanged_on_disk(&self, path: &Path) -> bool {
+        (self.read)(path).is_some_and(|text| self.matches_index(path, &text))
+    }
+
+    fn matches_index(&self, path: &Path, text: &str) -> bool {
+        self.index.get(path).is_some_and(|file| file.fingerprint == fingerprint(text))
+    }
+
+    /// Avoid parsing files without either name. Rename also verifies the index
+    /// for those files because their declarations can affect name resolution.
+    fn with_document_containing<R>(
+        &self, path: &Path, name: &str, replacement: Option<&str>, f: impl FnOnce(&Document) -> R,
+    ) -> Result<Option<R>, &'static str> {
+        let contains = |text: &str| text.contains(name) || replacement.is_some_and(|name| text.contains(name));
+        if let Some(document) = self.open.get(path) {
+            return Ok(contains(&document.text).then(|| f(document)));
+        }
+        let text = (self.read)(path).ok_or("A closed workspace file could not be read. Restore access and retry the rename.")?;
+        let has_name = contains(&text);
+        if (has_name || replacement.is_some()) && !self.matches_index(path, &text) {
+            return Err("A closed workspace file changed on disk. Open it and retry the rename.");
+        }
+        Ok(has_name.then(|| f(&Document::parse(text))))
     }
 
     /// Loads every `.blood` file under `root`, skipping hidden folders and build output.
@@ -229,7 +339,7 @@ impl Workspace {
 
     /// Resolve a direct call reported by the compiler to a unique declaration.
     pub(crate) fn call_at(&self, path: &Path, offset: usize) -> Option<(Target, std::ops::Range<usize>)> {
-        let document = self.document(path)?;
+        let document = &*self.document(path)?;
         let mut node = document.tree.root_node().descendant_for_byte_range(offset, offset + 1)?;
         loop {
             let call = match node.kind() {
@@ -251,10 +361,11 @@ impl Workspace {
     }
 
     pub fn definitions_with_trait_origins(&self, path: &Path, offset: usize) -> (Vec<Target>, Option<[Target; 2]>) {
-        let Some(document) = self.documents.get(path) else { return (vec![], None) };
+        let Some(document) = self.document(path) else { return (vec![], None) };
+        let document = document.as_ref();
         let Some(node) = name_at(document, offset) else { return (vec![], None) };
         let declarations = self.declarations();
-        let targets = self.resolve(&declarations, path, document, node);
+        let targets = self.resolve(declarations, path, document, node);
         let origin = match targets.as_slice() {
             [target] => declarations.iter().find(|item| item.target == *target)
                 .and_then(|item| item.trait_origins.as_deref().cloned()),
@@ -265,17 +376,18 @@ impl Workspace {
 
     /// Where the effective type of the name at `offset` is declared.
     pub fn type_definition(&self, path: &Path, offset: usize) -> Vec<Target> {
-        let Some(document) = self.documents.get(path) else { return vec![] };
+        let Some(document) = self.document(path) else { return vec![] };
+        let document = document.as_ref();
         let Some(node) = name_at(document, offset) else { return vec![] };
         let declarations = self.declarations();
-        let resolved = self.resolve(&declarations, path, document, node);
+        let resolved = self.resolve(declarations, path, document, node);
         let names = qualified_names(node);
         let receiver = if names.len() > 1 && is_value_name(names[0]) {
             let first = names[0];
             let fields: Vec<_> = names[1..names.len() - 1].iter()
                 .map(|name| strip_raw(document.text_of(*name))).collect();
             find_local(document, first, strip_raw(document.text_of(first)))
-                .and_then(|binding| self.local_member_receiver(document, binding, &fields, &declarations))
+                .and_then(|binding| self.local_member_receiver(document, binding, &fields, declarations))
         } else {
             None
         };
@@ -294,12 +406,12 @@ impl Workspace {
             let type_text = if let (Some(field), Some(receiver)) =
                 (declaration.filter(|d| d.kind == Kind::Field), receiver.as_deref())
             {
-                self.member_value_type(&declarations, receiver, field)
+                self.member_value_type(declarations, receiver, field)
             } else {
                 declaration.and_then(|declaration| declaration.value_type.clone()).or_else(|| {
-                    let home = self.documents.get(&target.path)?;
+                    let home = &*self.document(&target.path)?;
                     let binding = name_at(home, target.start)?;
-                    binding_type(home, binding).or_else(|| value_type(home, binding, &declarations))
+                    binding_type(home, binding).or_else(|| value_type(home, binding, declarations))
                 })
             };
             let Some(type_name) = type_text.as_deref().and_then(type_path_head) else { continue };
@@ -317,10 +429,11 @@ impl Workspace {
 
     /// Implementations of the trait, service, operation, or concrete type at `offset`.
     pub fn implementations(&self, path: &Path, offset: usize) -> Vec<Target> {
-        let Some(document) = self.documents.get(path) else { return vec![] };
+        let Some(document) = self.document(path) else { return vec![] };
+        let document = document.as_ref();
         let Some(node) = name_at(document, offset) else { return vec![] };
         let declarations = self.declarations();
-        let resolved = self.resolve(&declarations, path, document, node);
+        let resolved = self.resolve(declarations, path, document, node);
         let mut queries = Vec::new();
         for target in resolved {
             let Some(declaration) = declarations.iter().find(|declaration| declaration.target == target) else { continue };
@@ -342,7 +455,12 @@ impl Workspace {
         }
 
         let mut found = Vec::new();
-        for (other_path, other) in &self.documents {
+        for (other_path, file) in &self.index {
+            if !file.has_implementations {
+                continue;
+            }
+            let Some(other) = self.document(other_path) else { continue };
+            let other = other.as_ref();
             for item in named_children(other.tree.root_node()) {
                 match item.kind() {
                     "impl_item" => {
@@ -359,7 +477,7 @@ impl Workspace {
                                 _ => None,
                             };
                             if let Some(target_node) = target_node {
-                                let candidate = target(other_path, target_node);
+                                let candidate = target(other_path, other, target_node);
                                 if !found.contains(&candidate) {
                                     found.push(candidate);
                                 }
@@ -379,7 +497,7 @@ impl Workspace {
                                     .and_then(|member| implementation_member(other, item, member))
                                     .or((member.is_none()).then_some(layer_name));
                                 if let Some(target_node) = target_node {
-                                    let candidate = target(other_path, target_node);
+                                    let candidate = target(other_path, other, target_node);
                                     if !found.contains(&candidate) {
                                         found.push(candidate);
                                     }
@@ -397,60 +515,80 @@ impl Workspace {
     /// Every use of the name at `offset` in `path`: each name in the workspace that resolves to
     /// the same declaration, and the declaration itself when `include_declaration` is set.
     pub fn references(&self, path: &Path, offset: usize, include_declaration: bool) -> Vec<Target> {
-        self.find_uses(path, offset, include_declaration, false)
+        self.find_uses(path, offset, include_declaration, UseScope::Workspace).unwrap_or_default()
     }
 
     /// The uses of the name at `offset` within `path` itself, its declaration included, for an
     /// editor to highlight as the cursor moves.
     pub fn highlights(&self, path: &Path, offset: usize) -> Vec<Target> {
-        self.find_uses(path, offset, true, true)
+        self.find_uses(path, offset, true, UseScope::Document).unwrap_or_default()
     }
 
-    fn find_uses(&self, path: &Path, offset: usize, include_declaration: bool, this_file_only: bool) -> Vec<Target> {
-        let Some(document) = self.documents.get(path) else { return vec![] };
-        let Some(node) = name_at(document, offset) else { return vec![] };
+    fn find_uses(&self, path: &Path, offset: usize, include_declaration: bool, scope: UseScope<'_>)
+        -> Result<Vec<Target>, &'static str> {
+        let replacement = match scope {
+            UseScope::Rename(name) => Some(name),
+            _ => None,
+        };
+        let document = &*self.document(path).ok_or("Could not read the indexed file.")?;
+        let Some(node) = name_at(document, offset) else { return Ok(vec![]) };
         let declarations = self.declarations();
-        let targets = self.resolve(&declarations, path, document, node);
+        let targets = self.resolve(declarations, path, document, node);
         if targets.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
         let name = strip_raw(document.text_of(node));
         let mut found = Vec::new();
-        for (other_path, other) in &self.documents {
-            if this_file_only && other_path != path {
-                continue;
-            }
+        let mut uses_in = |other_path: &Path, other: &Document| {
             let mut stack = vec![other.tree.root_node()];
             while let Some(candidate) = stack.pop() {
                 let mut cursor = candidate.walk();
                 stack.extend(candidate.named_children(&mut cursor));
-                if !is_name(candidate) || strip_raw(other.text_of(candidate)) != name {
+                if !is_name(candidate) {
                     continue;
                 }
-                let here = target(other_path, candidate);
+                let candidate_name = strip_raw(other.text_of(candidate));
+                if replacement == Some(candidate_name) {
+                    return Err("The proposed name already occurs in this workspace.");
+                }
+                if candidate_name != name {
+                    continue;
+                }
+                let here = target(other_path, other, candidate);
                 let is_declaration = targets.contains(&here);
                 if is_declaration && !include_declaration {
                     continue;
                 }
-                if is_declaration || self.resolve(&declarations, other_path, other, candidate).iter().any(|t| targets.contains(t)) {
+                if is_declaration || self.resolve(declarations, other_path, other, candidate).iter().any(|t| targets.contains(t)) {
                     found.push(here);
                 }
             }
+            Ok(())
+        };
+        uses_in(path, document)?;
+        if !matches!(scope, UseScope::Document) {
+            for other_path in self.index.keys().filter(|other| *other != path) {
+                match self.with_document_containing(other_path, name, replacement, |other| uses_in(other_path, other)) {
+                    Ok(Some(result)) => result?,
+                    Err(error) if replacement.is_some() => return Err(error),
+                    _ => {}
+                }
+            }
         }
-        found
+        Ok(found)
     }
 
     /// Returns the name at the cursor and its unique, supported declaration.
     fn rename_symbol(&self, path: &Path, offset: usize) -> Option<(Target, Target, RenameStyle, bool, bool)> {
-        let document = self.document(path)?;
+        let document = &*self.document(path)?;
         let node = name_at(document, offset)?;
         if node.kind() != "identifier" || document.tree.root_node().has_error() {
             return None;
         }
         let declarations = self.declarations();
-        let resolved = self.resolve(&declarations, path, document, node);
+        let resolved = self.resolve(declarations, path, document, node);
         let [declaration] = resolved.as_slice() else { return None };
-        let home = self.document(&declaration.path)?;
+        let home = &*self.document(&declaration.path)?;
         let binding = name_at(home, declaration.start)?;
         let owner = binding_owner(binding).or_else(|| binding.parent())?;
         let support = match owner.kind() {
@@ -476,7 +614,7 @@ impl Workspace {
             _ => None,
         };
         support.map(|(style, requires_compiler, rename_implementations)| {
-            (target(path, node), declaration.clone(), style, requires_compiler, rename_implementations)
+            (target(path, document, node), declaration.clone(), style, requires_compiler, rename_implementations)
         })
     }
 
@@ -522,26 +660,16 @@ impl Workspace {
         {
             return Err("The proposed name is reserved in Blood.");
         }
-        let selected_document = self.document(path).expect("indexed selection");
+        let selected_document = self.document(path).ok_or("The selected file changed on disk. Open it and retry the rename.")?;
         if selected_document.text[selection.start..selection.end] == *new_name {
             return Ok(RenameResult { edits: vec![], requires_compiler: false, requires_blood_0_0_26: false });
         }
 
-        for document in self.documents.values() {
-            let mut nodes = vec![document.tree.root_node()];
-            while let Some(node) = nodes.pop() {
-                if is_name(node) && strip_raw(document.text_of(node)) == new_name {
-                    return Err("The proposed name already occurs in this workspace.");
-                }
-                nodes.extend(node.named_children(&mut node.walk()));
-            }
-        }
-
         let declarations = self.declarations();
         let field = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Field);
-        let mut affected = self.references(path, offset, true);
+        let mut affected = self.find_uses(path, offset, true, UseScope::Rename(new_name))?;
         let pattern_labels = if let Some(field) = field {
-            self.shorthand_pattern_labels(&declarations, field)?
+            self.shorthand_pattern_labels(declarations, field)?
         } else {
             vec![]
         };
@@ -564,64 +692,63 @@ impl Workspace {
             return Err("Could not verify every rename location.");
         }
         let function = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Function);
-        let home = self.document(&declaration.path).expect("indexed declaration");
-        let binding = name_at(home, declaration.start).expect("verified declaration");
+        let home = &*self.document(&declaration.path).ok_or("Could not read the indexed declaration.")?;
+        let binding = name_at(home, declaration.start).ok_or("Could not verify the rename declaration.")?;
         let requires_blood_0_0_26 = home.text_of(binding).starts_with(|c: char| c.is_ascii_uppercase())
             && binding_owner(binding).is_some_and(|owner| shorthand_destructuring_binding(binding, owner));
-        for edit in &affected {
-            let document = self.document(&edit.path).expect("indexed rename location");
-            let node = name_at(document, edit.start).ok_or("Could not verify a rename location.")?;
-            if implementation_declarations.contains(edit) {
-                if document.tree.root_node().has_error() || node.kind() != "identifier" {
-                    return Err("An implementation member needs a manual edit.");
+        let mut edits_by_file: HashMap<PathBuf, Vec<Target>> = HashMap::new();
+        for edit in affected {
+            edits_by_file.entry(edit.path.clone()).or_default().push(edit);
+        }
+        let mut edits = Vec::new();
+        for (file, targets) in edits_by_file {
+            let document = &*self.document(&file).ok_or("An affected file changed on disk. Open it and retry the rename.")?;
+            for edit in targets {
+                let node = name_at(document, edit.start).ok_or("Could not verify a rename location.")?;
+                if implementation_declarations.contains(&edit) {
+                    if document.tree.root_node().has_error() || node.kind() != "identifier" {
+                        return Err("An implementation member needs a manual edit.");
+                    }
+                    edits.push(SourceEdit { target: edit, replacement: new_name.to_string() });
+                    continue;
                 }
-                continue;
-            }
-            let resolved_here = if pattern_labels.contains(edit) {
-                initializer_fields(document, node, &declarations)
-            } else {
-                self.resolve(&declarations, &edit.path, document, node)
-            };
-            let shorthand = shorthand_field(node).is_some();
-            let unsafe_role = node.parent().is_some_and(|parent| {
-                matches!(parent.kind(), "argument" | "type_segment")
-                    || parent.kind() == "field_initializer" && !shorthand
-            });
-            let verified_shorthand = shorthand && resolved_here.len() <= 2 && resolved_here.contains(&declaration);
-            if document.tree.root_node().has_error() || node.kind() != "identifier"
-                || !requires_compiler && unsafe_role
-                || resolved_here != [declaration.clone()] && !verified_shorthand
-            {
-                return Err("An affected use is ambiguous or needs a manual edit.");
-            }
-            if edit != &declaration && let Some(function) = function {
-                let names = qualified_names(node);
-                let namespace = if names.len() > 1 {
-                    Some(names[..names.len() - 1].iter().map(|name| document.text_of(*name)).collect::<Vec<_>>().join("."))
+                let resolved_here = if pattern_labels.contains(&edit) {
+                    initializer_fields(document, node, declarations)
                 } else {
-                    document_namespace(document)
+                    self.resolve(declarations, &edit.path, document, node)
                 };
-                if namespace != function.namespace {
-                    return Err("An affected use could not be verified in its namespace.");
+                let shorthand = shorthand_field(node).is_some();
+                let unsafe_role = node.parent().is_some_and(|parent| {
+                    matches!(parent.kind(), "argument" | "type_segment")
+                        || parent.kind() == "field_initializer" && !shorthand
+                });
+                let verified_shorthand = shorthand && resolved_here.len() <= 2 && resolved_here.contains(&declaration);
+                if document.tree.root_node().has_error() || node.kind() != "identifier"
+                    || !requires_compiler && unsafe_role
+                    || resolved_here != [declaration.clone()] && !verified_shorthand
+                {
+                    return Err("An affected use is ambiguous or needs a manual edit.");
                 }
+                if edit != declaration && let Some(function) = function {
+                    let names = qualified_names(node);
+                    let namespace = if names.len() > 1 {
+                        Some(names[..names.len() - 1].iter().map(|name| document.text_of(*name)).collect::<Vec<_>>().join("."))
+                    } else {
+                        document_namespace(document)
+                    };
+                    if namespace != function.namespace {
+                        return Err("An affected use could not be verified in its namespace.");
+                    }
+                }
+                let replacement = if shorthand {
+                    let old_name = strip_raw(document.text_of(node));
+                    if field.is_some() { format!("{new_name}: {old_name}") } else { format!("{old_name}: {new_name}") }
+                } else {
+                    new_name.to_string()
+                };
+                edits.push(SourceEdit { target: edit, replacement });
             }
         }
-        let edits: Vec<SourceEdit> = affected.into_iter().map(|edit| {
-            let document = self.document(&edit.path).expect("indexed rename location");
-            let node = name_at(document, edit.start).expect("verified rename location");
-            let shorthand = shorthand_field(node).is_some();
-            let replacement = if shorthand {
-                let old_name = strip_raw(document.text_of(node));
-                if field.is_some() {
-                    format!("{new_name}: {old_name}")
-                } else {
-                    format!("{old_name}: {new_name}")
-                }
-            } else {
-                new_name.to_string()
-            };
-            SourceEdit { target: edit, replacement }
-        }).collect();
         let requires_compiler = requires_compiler || edits.iter().any(|edit| edit.replacement != new_name);
         Ok(RenameResult { edits, requires_compiler, requires_blood_0_0_26 })
     }
@@ -630,35 +757,38 @@ impl Workspace {
     /// resolve to the binding. A field rename also needs the token's label.
     fn shorthand_pattern_labels(&self, declarations: &[Declaration], field: &Declaration) -> Result<Vec<Target>, &'static str> {
         let mut labels = Vec::new();
-        for (path, document) in &self.documents {
-            let mut nodes = vec![document.tree.root_node()];
-            while let Some(node) = nodes.pop() {
-                nodes.extend(node.named_children(&mut node.walk()));
-                if !is_name(node) || strip_raw(document.text_of(node)) != field.name {
-                    continue;
+        for path in self.index.keys() {
+            self.with_document_containing(path, &field.name, Some(&field.name), |document| {
+                let mut nodes = vec![document.tree.root_node()];
+                while let Some(node) = nodes.pop() {
+                    nodes.extend(node.named_children(&mut node.walk()));
+                    if !is_name(node) || strip_raw(document.text_of(node)) != field.name {
+                        continue;
+                    }
+                    if let Some((_, variant)) = field.owner.as_deref().and_then(|owner| owner.rsplit_once('.'))
+                        && let Some((subject, implicit)) = labeled_construct(node).and_then(implicit_match_pattern)
+                        && strip_raw(document.text_of(implicit)) == variant
+                        && match_subject_enum(document, subject, declarations).is_none()
+                    {
+                        return Err("An inferred variant pattern's enum could not be resolved.");
+                    }
+                    if shorthand_field(node).is_none() || pattern_owner(node).is_none() {
+                        continue;
+                    }
+                    let fields = initializer_fields(document, node, declarations);
+                    if !fields.contains(&field.target) {
+                        continue;
+                    }
+                    if fields.len() != 1 {
+                        return Err("A shorthand pattern field could not be resolved uniquely.");
+                    }
+                    if field.name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        return Err("Expanding this uppercase shorthand could change the pattern. Rename its local binding first.");
+                    }
+                    labels.push(target(path, document, node));
                 }
-                if let Some((_, variant)) = field.owner.as_deref().and_then(|owner| owner.rsplit_once('.'))
-                    && let Some((subject, implicit)) = labeled_construct(node).and_then(implicit_match_pattern)
-                    && strip_raw(document.text_of(implicit)) == variant
-                    && match_subject_enum(document, subject, declarations).is_none()
-                {
-                    return Err("An inferred variant pattern's enum could not be resolved.");
-                }
-                if shorthand_field(node).is_none() || pattern_owner(node).is_none() {
-                    continue;
-                }
-                let fields = initializer_fields(document, node, declarations);
-                if !fields.contains(&field.target) {
-                    continue;
-                }
-                if fields.len() != 1 {
-                    return Err("A shorthand pattern field could not be resolved uniquely.");
-                }
-                if field.name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    return Err("Expanding this uppercase shorthand could change the pattern. Rename its local binding first.");
-                }
-                labels.push(target(path, node));
-            }
+                Ok(())
+            })?.transpose()?;
         }
         Ok(labels)
     }
@@ -667,20 +797,28 @@ impl Workspace {
         self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count()).map(PathBuf::as_path)
     }
 
-    pub fn documents_with_edits(&self, edits: &[SourceEdit]) -> Vec<(PathBuf, String)> {
-        self.documents.keys().filter_map(|path| {
-            self.document_with_edits(path, edits).map(|text| (path.clone(), text))
-        }).collect()
+    pub fn snapshot(&self, root: &Path, edits: &[SourceEdit]) -> WorkspaceSnapshot {
+        let files = self.index.iter().filter(|(path, _)| path.starts_with(root)).map(|(path, index)| {
+            let source = match self.open.get(path) {
+                Some(document) => SnapshotSource::Open(Arc::clone(document)),
+                None => SnapshotSource::Closed(index.fingerprint),
+            };
+            (path.clone(), source)
+        }).collect();
+        WorkspaceSnapshot { files, edits: edits.to_vec() }
     }
 
     pub fn document_with_edits(&self, path: &Path, edits: &[SourceEdit]) -> Option<String> {
-        let mut text = self.document(path)?.text.clone();
-        let mut replacements: Vec<_> = edits.iter().filter(|edit| edit.target.path == path).collect();
-        replacements.sort_by_key(|edit| std::cmp::Reverse(edit.target.start));
-        for edit in replacements {
-            text.replace_range(edit.target.start..edit.target.end, &edit.replacement);
-        }
-        Some(text)
+        let text = if let Some(document) = self.open.get(path) {
+            document.text.clone()
+        } else {
+            let text = (self.read)(path)?;
+            if !self.matches_index(path, &text) {
+                return None;
+            }
+            text
+        };
+        Some(apply_edits(path, text, edits))
     }
 
     pub fn can_edit_from(&self, from: &Path, destination: &Path) -> bool {
@@ -696,7 +834,8 @@ impl Workspace {
 
     /// Names to suggest at `offset`: locals and workspace declarations, or members after a dot.
     pub fn completions(&self, path: &Path, offset: usize) -> Vec<Completion> {
-        let Some(document) = self.documents.get(path) else { return vec![] };
+        let Some(document) = self.document(path) else { return vec![] };
+        let document = document.as_ref();
         let text = &document.text;
         let start = completion_word_start(text, offset);
         if text[..start].ends_with('.') {
@@ -717,7 +856,7 @@ impl Workspace {
         }
         for declaration in self.declarations() {
             if declaration.owner.is_none() && seen.insert(declaration.name.clone()) {
-                out.push(Completion { label: declaration.name, kind: declaration.kind, detail: declaration.detail,
+                out.push(Completion { label: declaration.name.clone(), kind: declaration.kind, detail: declaration.detail.clone(),
                     documentation: None, origin: None });
             }
         }
@@ -731,10 +870,10 @@ impl Workspace {
         let Some((first, rest)) = segments.split_first() else { return vec![] };
         let declarations = self.declarations();
         if let Some(binding) = member_binding(document, start, first) {
-            let Some(receiver) = self.local_member_receiver(document, binding, rest, &declarations) else {
+            let Some(receiver) = self.local_member_receiver(document, binding, rest, declarations) else {
                 return vec![];
             };
-            return self.completions_of_type(&declarations, &receiver);
+            return self.completions_of_type(declarations, &receiver);
         }
 
         let last = segments.last().expect("a path has a segment");
@@ -756,7 +895,7 @@ impl Workspace {
     }
 
     pub fn completion_type_probe(&self, path: &Path, offset: usize) -> Option<TypeProbe> {
-        let document = self.document(path)?;
+        let document = &*self.document(path)?;
         let start = completion_word_start(&document.text, offset);
         let dot = document.text[..start].strip_suffix('.')?.len();
         let (first_start, names) = member_path(document, dot);
@@ -768,7 +907,7 @@ impl Workspace {
             .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         {
             probe.edits.push(SourceEdit {
-                target: Target { path: path.to_path_buf(), start, end: start },
+                target: Target::new(path, document, start, start),
                 replacement: "blood_lsp_incomplete_member".to_string(),
             });
         }
@@ -777,13 +916,14 @@ impl Workspace {
 
     pub fn completions_with_receiver_type(&self, path: &Path, offset: usize, ty: &str) -> Vec<Completion> {
         let Some(document) = self.document(path) else { return vec![] };
+        let document = document.as_ref();
         let start = completion_word_start(&document.text, offset);
         let Some(before) = document.text[..start].strip_suffix('.') else { return vec![] };
         let (_, names) = member_path(document, before.len());
         let Some((_, fields)) = names.split_first() else { return vec![] };
         let declarations = self.declarations();
-        self.member_receiver(ty.to_string(), fields, &declarations)
-            .map_or_else(Vec::new, |receiver| self.completions_of_type(&declarations, &receiver))
+        self.member_receiver(ty.to_string(), fields, declarations)
+            .map_or_else(Vec::new, |receiver| self.completions_of_type(declarations, &receiver))
     }
 
     fn completions_of_type(&self, declarations: &[Declaration], receiver: &str) -> Vec<Completion> {
@@ -801,6 +941,7 @@ impl Workspace {
     fn describe_trait_completion(&self, member: &Declaration, declarations: &[Declaration], completion: &mut Completion) {
         let Some([trait_target, operation_target]) = member.trait_origins.as_deref() else { return };
         let Some(home) = self.document(&operation_target.path) else { return };
+        let home = home.as_ref();
         let Some(name) = name_at(home, operation_target.start) else { return };
         let Some(operation) = name.parent().filter(|node| node.kind() == "fn_item") else { return };
         let Some(params) = operation.child_by_field_name("parameters") else { return };
@@ -820,8 +961,8 @@ impl Workspace {
         let docs = doc_comment(home, operation);
         completion.documentation = if docs.is_empty() {
             self.document(&member.target.path)
-                .and_then(|document| name_at(document, member.target.start)
-                    .and_then(|name| name.parent()).map(|item| doc_comment(document, item)))
+                .and_then(|document| name_at(&document, member.target.start)
+                    .and_then(|name| name.parent()).map(|item| doc_comment(&document, item)))
                 .filter(|docs| !docs.is_empty())
         } else {
             Some(docs)
@@ -837,13 +978,13 @@ impl Workspace {
     /// What the name at `offset` is, as Markdown: its signature or type in a Blood code block,
     /// followed by the doc comment above its declaration.
     pub fn hover(&self, path: &Path, offset: usize) -> Option<String> {
-        let document = self.documents.get(path)?;
+        let document = &*self.document(path)?;
         let node = name_at(document, offset)?;
         let declarations = self.declarations();
-        let target = self.resolve(&declarations, path, document, node).into_iter().next()?;
-        let home = self.documents.get(&target.path)?;
+        let target = self.resolve(declarations, path, document, node).into_iter().next()?;
+        let home = &*self.document(&target.path)?;
         let name = home.tree.root_node().named_descendant_for_byte_range(target.start, target.end)?;
-        let (code, item) = describe(home, name, &declarations)?;
+        let (code, item) = describe(home, name, declarations)?;
         let docs = doc_comment(home, item);
         let mut text = format!("```blood\n{code}\n```");
         if !docs.is_empty() {
@@ -854,14 +995,14 @@ impl Workspace {
     }
 
     pub fn hover_type_probe(&self, path: &Path, offset: usize) -> Option<TypeProbe> {
-        let document = self.document(path)?;
+        let document = &*self.document(path)?;
         let name = name_at(document, offset)?;
         let declarations = self.declarations();
-        let binding = self.resolve(&declarations, path, document, name).into_iter().next()?;
+        let binding = self.resolve(declarations, path, document, name).into_iter().next()?;
         if binding.path != path {
             return None;
         }
-        self.binding_type_probe(path, document, name_at(document, binding.start)?, &declarations)
+        self.binding_type_probe(path, document, name_at(document, binding.start)?, declarations)
     }
 
     fn binding_type_probe(&self, path: &Path, document: &Document, binding: Node,
@@ -876,16 +1017,16 @@ impl Workspace {
         let value = statement.child_by_field_name("value").filter(|node| !node.has_error())?;
         if value_type(document, binding, declarations).is_some() {
             let function = called_function(document, unwrap_value(value)?, declarations)?;
-            let home = self.document(&function.target.path)?;
+            let home = &*self.document(&function.target.path)?;
             let item = name_at(home, function.target.start)?.parent()?;
             if !named_children(item).iter().any(|child| child.kind() == "type_parameters") {
                 return None;
             }
         }
         Some(TypeProbe {
-            binding: target(path, binding),
+            binding: target(path, document, binding),
             edits: vec![SourceEdit {
-                target: target(path, value),
+                target: target(path, document, value),
                 replacement: format!("if true {{ {} }} else {{ ${} }}", document.text_of(value), crate::type_probe::HOLE),
             }],
         })
@@ -893,7 +1034,8 @@ impl Workspace {
 
     /// Inferred types for simple, unannotated `let` bindings in the requested byte range.
     pub fn type_hints(&self, path: &Path, start: usize, end: usize) -> Vec<TypeHint> {
-        let Some(document) = self.documents.get(path) else { return vec![] };
+        let Some(document) = self.document(path) else { return vec![] };
+        let document = document.as_ref();
         let declarations = self.declarations();
         let mut hints = Vec::new();
         let mut stack = vec![document.tree.root_node()];
@@ -912,7 +1054,7 @@ impl Workspace {
             if name.end_byte() <= start || name.start_byte() >= end {
                 continue;
             }
-            if let Some(ty) = type_of_let(document, *name, &declarations) {
+            if let Some(ty) = type_of_let(document, *name, declarations) {
                 hints.push(TypeHint { offset: name.end_byte(), label: format!(": {ty}") });
             }
         }
@@ -922,7 +1064,7 @@ impl Workspace {
 
     /// The signature of the call surrounding `offset` and its active argument.
     pub fn signature_help(&self, path: &Path, offset: usize) -> Option<CallSignature> {
-        let document = self.documents.get(path)?;
+        let document = &*self.document(path)?;
         let root = document.tree.root_node();
         let at = offset.min(document.text.len());
         let mut node = root.descendant_for_byte_range(at.saturating_sub(1), at)?;
@@ -935,8 +1077,8 @@ impl Workspace {
         }
         let name = dotted_names(function)?.pop()?;
         let declarations = self.declarations();
-        let target = self.resolve(&declarations, path, document, name).into_iter().next()?;
-        let home = self.documents.get(&target.path)?;
+        let target = self.resolve(declarations, path, document, name).into_iter().next()?;
+        let home = &*self.document(&target.path)?;
         let declared_name = name_at(home, target.start)?;
         let item = binding_owner(declared_name).or_else(|| declared_name.parent())?;
         if item.kind() != "fn_item" {
@@ -966,14 +1108,14 @@ impl Workspace {
         let name = strip_raw(document.text_of(node));
 
         if is_declaration_name(document, node) {
-            return vec![target(path, node)];
+            return vec![target(path, document, node)];
         }
         let fields = initializer_fields(document, node, declarations);
         if !fields.is_empty() {
             if node.parent().is_some_and(|initializer| initializer.child_by_field_name("value").is_none())
                 && let Some(local) = find_local(document, node, name)
             {
-                let mut resolved = vec![target(path, local)];
+                let mut resolved = vec![target(path, document, local)];
                 resolved.extend(fields);
                 return resolved;
             }
@@ -981,7 +1123,7 @@ impl Workspace {
         }
         if is_value_name(node) {
             if let Some(local) = find_local(document, node, name) {
-                return vec![target(path, local)];
+                return vec![target(path, document, local)];
             }
         }
 
@@ -1050,7 +1192,7 @@ impl Workspace {
         let Some(structure) = declarations.iter().find(|item| {
             item.kind == Kind::Struct && item.name == owner && item.namespace == field.namespace
         }) else { return Some(written.to_string()) };
-        let home = self.document(&structure.target.path)?;
+        let home = &*self.document(&structure.target.path)?;
         let item = name_at(home, structure.target.start)?.parent()?;
         let Some(parameters) = named_children(item).into_iter().find(|child| child.kind() == "type_parameters") else {
             return Some(written.to_string());
@@ -1071,81 +1213,111 @@ impl Workspace {
         Some(arguments[index].to_string())
     }
 
-    pub(crate) fn document_declarations(&self, path: &Path) -> Vec<Declaration> {
-        let mut out = Vec::new();
-        if let Some(document) = self.document(path) {
-            collect_declarations(path, document, &mut out);
-        }
-        out
+    pub(crate) fn document_declarations(&self, path: &Path) -> &[Declaration] {
+        self.index.get(path).map_or(&[], |file| &file.declarations)
     }
 
-    pub(crate) fn declarations(&self) -> Vec<Declaration> {
-        let mut out = Vec::new();
-        for (path, document) in &self.documents {
-            collect_declarations(path, document, &mut out);
-        }
-        let mut implementations = Vec::new();
-        for (path, document) in &self.documents {
-            let namespace = document_namespace(document);
-            for item in named_children(document.tree.root_node()).into_iter().filter(|item| item.kind() == "impl_item") {
-                self.collect_impl_methods(path, document, item, namespace.as_deref(), &out, &mut implementations);
+    pub(crate) fn declarations(&self) -> &[Declaration] {
+        self.declarations.get_or_init(|| {
+            let mut declarations: Vec<_> = self.index.values().flat_map(|file| &file.declarations).cloned().collect();
+            let mut nominals: HashMap<&str, Vec<&Declaration>> = HashMap::new();
+            let mut operations: HashMap<(&Path, &str), Vec<&Declaration>> = HashMap::new();
+            for item in &declarations {
+                if matches!(item.kind, Kind::Struct | Kind::Enum | Kind::Trait) {
+                    nominals.entry(&item.name).or_default().push(item);
+                }
+                if item.concrete_trait_operation && let Some(owner) = item.owner.as_deref() {
+                    operations.entry((item.target.path.as_path(), owner)).or_default().push(item);
+                }
             }
-        }
-        out.extend(implementations);
-        out
-    }
-
-    fn collect_impl_methods(&self, path: &Path, document: &Document, item: Node, namespace: Option<&str>,
-        declarations: &[Declaration], out: &mut Vec<Declaration>) {
-        if named_children(item).iter().any(|child| child.kind() == "type_parameters") {
-            return;
-        }
-        let Some(receiver) = item.child_by_field_name("type").map(|node| document.text_of(node)) else { return };
-        let Some(trait_path) = item.child_by_field_name("trait").map(|node| document.text_of(node)) else { return };
-        let Some(receiver) = concrete_nominal(declarations, receiver, namespace, &[Kind::Struct, Kind::Enum]) else { return };
-        let Some(trait_decl) = concrete_nominal(declarations, trait_path, namespace, &[Kind::Trait]) else { return };
-        let Some(home) = self.document(&trait_decl.target.path) else { return };
-        let Some(trait_node) = name_at(home, trait_decl.target.start).and_then(|name| name.parent()) else { return };
-        if named_children(trait_node).iter().any(|child| child.kind() == "type_parameters") {
-            return;
-        }
-        for operation in named_children(trait_node).into_iter().filter(|child| child.kind() == "fn_item") {
-            let Some(parameter) = operation.child_by_field_name("parameters").and_then(|params| {
-                named_children(params).into_iter().find(|parameter| parameter.kind() == "parameter")
-            }) else { continue };
-            let Some(ty) = parameter.child_by_field_name("type") else { continue };
-            if !matches!(one_line(home.text_of(ty)).as_str(), "Self" | "view Self") {
-                continue;
+            let mut methods = Vec::new();
+            for implementation in self.index.values().flat_map(|file| &file.implementations) {
+                let namespace = implementation.namespace.as_deref();
+                let Some(receiver) = concrete_nominal(&nominals, &implementation.receiver, namespace, &[Kind::Struct, Kind::Enum]) else { continue };
+                let Some(trait_item) = concrete_nominal(&nominals, &implementation.trait_path, namespace, &[Kind::Trait]) else { continue };
+                let Some(members) = operations.get(&(trait_item.target.path.as_path(), trait_item.name.as_str())) else { continue };
+                for member in members {
+                    if let Some(method) = implementation.methods.iter().find(|method| method.name == member.name) {
+                        let mut method = method.clone();
+                        method.owner = Some(receiver.name.clone());
+                        method.namespace = receiver.namespace.clone();
+                        method.trait_origins = Some(Box::new([trait_item.target.clone(), member.target.clone()]));
+                        methods.push(method);
+                    }
+                }
             }
-            let Some(operation_name) = operation.child_by_field_name("name") else { continue };
-            let name = strip_raw(home.text_of(operation_name));
-            if name == "copy" {
-                continue;
-            }
-            let Some((method_name, method)) = implementation_member(document, item, name)
-                .and_then(|name| name.parent().map(|function| (name, function))) else { continue };
-            if method.kind() != "fn_item" || method.child_by_field_name("body").is_none() {
-                continue;
-            }
-            out.push(Declaration {
-                owner: Some(receiver.name.clone()),
-                name: name.to_string(),
-                kind: Kind::ImplMethod,
-                detail: Some(signature(document, method)),
-                namespace: receiver.namespace.clone(),
-                value_type: method.child_by_field_name("return").map(|ty| document.text_of(ty).to_string()),
-                target: target(path, method_name),
-                trait_origins: Some(Box::new([
-                    trait_decl.target.clone(),
-                    target(&trait_decl.target.path, operation_name),
-                ])),
-            });
-        }
+            declarations.extend(methods);
+            declarations
+        })
     }
 }
 
-fn target(path: &Path, node: Node) -> Target {
-    Target { path: path.to_path_buf(), start: node.start_byte(), end: node.end_byte() }
+/// Source revisions for staging a compiler invocation one file at a time.
+pub struct WorkspaceSnapshot {
+    files: Vec<(PathBuf, SnapshotSource)>,
+    edits: Vec<SourceEdit>,
+}
+
+enum SnapshotSource {
+    Open(Arc<Document>),
+    Closed(u64),
+}
+
+impl WorkspaceSnapshot {
+    pub fn documents(self) -> impl Iterator<Item = Result<(PathBuf, String), &'static str>> {
+        self.files.into_iter().map(move |(path, source)| {
+            let text = match source {
+                SnapshotSource::Open(document) => document.text.clone(),
+                SnapshotSource::Closed(expected) => {
+                    let text = fs::read_to_string(&path).map_err(|_| "Could not read an indexed Blood source file.")?;
+                    if fingerprint(&text) != expected {
+                        return Err("An indexed Blood source changed on disk. Open it and retry.");
+                    }
+                    text
+                }
+            };
+            let text = apply_edits(&path, text, &self.edits);
+            Ok((path, text))
+        })
+    }
+}
+
+fn apply_edits(path: &Path, mut text: String, edits: &[SourceEdit]) -> String {
+    let mut replacements: Vec<_> = edits.iter().filter(|edit| edit.target.path == path).collect();
+    replacements.sort_by_key(|edit| std::cmp::Reverse(edit.target.start));
+    for edit in replacements {
+        text.replace_range(edit.target.start..edit.target.end, &edit.replacement);
+    }
+    text
+}
+
+fn index_impl(path: &Path, document: &Document, item: Node, namespace: &Option<String>) -> Option<IndexedImpl> {
+    if named_children(item).iter().any(|child| child.kind() == "type_parameters") {
+        return None;
+    }
+    let receiver = document.text_of(item.child_by_field_name("type")?);
+    let trait_path = document.text_of(item.child_by_field_name("trait")?);
+    if !is_simple_type_path(receiver) || !is_simple_type_path(trait_path) {
+        return None;
+    }
+    let methods = named_children(item).into_iter().filter(|method| {
+        method.kind() == "fn_item" && method.child_by_field_name("body").is_some()
+    }).filter_map(|method| {
+        let name = method.child_by_field_name("name")?;
+        Some(Declaration {
+            owner: None, name: strip_raw(document.text_of(name)).to_string(), kind: Kind::ImplMethod,
+            detail: Some(signature(document, method)), namespace: None,
+            value_type: method.child_by_field_name("return").map(|ty| document.text_of(ty).to_string()),
+            target: target(path, document, name), trait_origins: None, concrete_trait_operation: false,
+        })
+    }).collect();
+    Some(IndexedImpl {
+        receiver: receiver.to_string(), trait_path: trait_path.to_string(), namespace: namespace.clone(), methods,
+    })
+}
+
+fn target(path: &Path, document: &Document, node: Node) -> Target {
+    Target::new(path, document, node.start_byte(), node.end_byte())
 }
 
 fn strip_raw(name: &str) -> &str {
@@ -1559,11 +1731,12 @@ fn members_of_type<'a>(declarations: &'a [Declaration], ty: &str) -> Vec<&'a Dec
     }).collect()
 }
 
-fn concrete_nominal<'a>(declarations: &'a [Declaration], path: &str, namespace: Option<&str>, kinds: &[Kind]) -> Option<&'a Declaration> {
+fn concrete_nominal<'a>(declarations: &HashMap<&str, Vec<&'a Declaration>>, path: &str, namespace: Option<&str>, kinds: &[Kind]) -> Option<&'a Declaration> {
     if !is_simple_type_path(path) {
         return None;
     }
-    let mut candidates = declarations.iter().filter(|declaration| {
+    let name = strip_raw(path.rsplit('.').next()?);
+    let mut candidates = declarations.get(name)?.iter().copied().filter(|declaration| {
         kinds.contains(&declaration.kind)
             && matches_type_path(path, &declaration.name, declaration.namespace.as_deref())
             && (path.contains('.') || declaration.namespace.as_deref() == namespace)
@@ -1726,8 +1899,9 @@ fn collect_fields(path: &Path, document: &Document, container: Node, owner: &str
             detail: field_type.clone(),
             namespace: namespace.clone(),
             value_type: field_type,
-            target: target(path, name),
+            target: target(path, document, name),
             trait_origins: None,
+            concrete_trait_operation: false,
         });
     }
 }
@@ -1765,8 +1939,9 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     detail: Some(signature(document, item)),
                     namespace: namespace.clone(),
                     value_type: type_text("return"),
-                    target: target(path, last),
+                    target: target(path, document, last),
                     trait_origins: None,
+                    concrete_trait_operation: false,
                 });
             }
             "struct_item" | "const_item" | "layer_item" => {
@@ -1783,8 +1958,9 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     detail: type_text("type"),
                     namespace: namespace.clone(),
                     value_type: type_text("type"),
-                    target: target(path, last),
+                    target: target(path, document, last),
                     trait_origins: None,
+                    concrete_trait_operation: false,
                 });
                 if kind == Kind::Struct {
                     collect_fields(path, document, item, &struct_name, &namespace, out);
@@ -1806,10 +1982,13 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     detail: None,
                     namespace: namespace.clone(),
                     value_type: None,
-                    target: target(path, last),
+                    target: target(path, document, last),
                     trait_origins: None,
+                    concrete_trait_operation: false,
                 });
-                for member in named_children(item).into_iter().filter(|member| matches!(member.kind(), "variant" | "fn_item" | "const_item")) {
+                let members = named_children(item);
+                let concrete_trait = kind == Kind::Trait && !members.iter().any(|child| child.kind() == "type_parameters");
+                for member in members.into_iter().filter(|member| matches!(member.kind(), "variant" | "fn_item" | "const_item")) {
                     if let Some(member_name) = member.child_by_field_name("name") {
                         let kind = if member.kind() == "const_item" { Kind::Constant } else { member_kind };
                         let name = strip_raw(document.text_of(member_name));
@@ -1820,8 +1999,13 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                             detail: (member.kind() == "fn_item").then(|| signature(document, member)),
                             namespace: namespace.clone(),
                             value_type: member.child_by_field_name("return").map(|t| document.text_of(t).to_string()),
-                            target: target(path, member_name),
+                            target: target(path, document, member_name),
                             trait_origins: None,
+                            concrete_trait_operation: concrete_trait && member.kind() == "fn_item" && name != "copy"
+                                && member.child_by_field_name("parameters").and_then(|params| {
+                                    named_children(params).into_iter().find(|parameter| parameter.kind() == "parameter")
+                                }).and_then(|parameter| parameter.child_by_field_name("type"))
+                                    .is_some_and(|ty| matches!(one_line(document.text_of(ty)).as_str(), "Self" | "view Self")),
                         });
                         if kind == Kind::EnumMember {
                             collect_fields(path, document, member, &format!("{type_name}.{name}"), &namespace, out);
@@ -1838,12 +2022,93 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
 mod tests {
     use super::*;
 
+    fn staged_documents(workspace: &Workspace, edits: &[SourceEdit]) -> Vec<(PathBuf, String)> {
+        workspace.index.keys().map(|path| (path.clone(), workspace.document_with_edits(path, edits).unwrap())).collect()
+    }
+
+    /// A workspace of closed `files`, read from memory instead of the disk.
     fn workspace(files: &[(&str, &str)]) -> Workspace {
+        let texts: HashMap<PathBuf, String> = files.iter().map(|(p, t)| (PathBuf::from(p), t.to_string())).collect();
         let mut w = Workspace::new();
+        w.read = Box::new(move |path| texts.get(path).cloned());
         for (path, text) in files {
             w.set(PathBuf::from(path), text.to_string());
         }
         w
+    }
+
+    #[test]
+    fn closed_files_keep_only_their_declarations() {
+        let (w, offset) = marked(&[
+            ("native.blood", "fn ok(rc: i32) {}\n"),
+            ("main.blood", "fn main() {\n    ok|(1)\n}\n"),
+        ], "main.blood");
+        assert!(w.open.is_empty());
+        assert_eq!(w.len(), 2);
+        let found = w.definition(Path::new("main.blood"), offset);
+        assert_eq!(found.iter().map(|t| (t.path.to_str().unwrap(), t.start_position)).collect::<Vec<_>>(), [("native.blood", (0, 3))]);
+        assert!(w.open.is_empty(), "a request must not keep a closed file loaded");
+    }
+
+    #[test]
+    fn closing_a_file_drops_its_tree_and_unsaved_text() {
+        let mut w = workspace(&[("main.blood", "fn saved() {}\n")]);
+        w.set_open(PathBuf::from("main.blood"), "fn unsaved() {}\n".to_string(), 2);
+        assert!(w.declarations().iter().any(|d| d.name == "unsaved"));
+        w.close(PathBuf::from("main.blood"));
+        assert!(w.open.is_empty());
+        let names: Vec<_> = w.declarations().iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["saved"]);
+    }
+
+    #[test]
+    fn a_closed_file_changed_on_disk_is_detected() {
+        let disk = std::rc::Rc::new(std::cell::RefCell::new("fn ok() {}\n".to_string()));
+        let mut w = Workspace::new();
+        let reader = disk.clone();
+        w.read = Box::new(move |_| Some(reader.borrow().clone()));
+        w.set(PathBuf::from("main.blood"), disk.borrow().clone());
+        assert!(w.unchanged_on_disk(Path::new("main.blood")));
+        *disk.borrow_mut() = "fn ok() {}\nfn more() {}\n".to_string();
+        assert!(!w.unchanged_on_disk(Path::new("main.blood")));
+    }
+
+    #[test]
+    fn hover_does_not_use_an_indexed_offset_in_changed_closed_text() {
+        let (mut workspace, offset) = marked(&[
+            ("api.blood", "namespace demo\nfn first() -> u64 { 42 }\n"),
+            ("main.blood", "namespace demo\nfn consumer() -> u64 { fir|st() }\n"),
+        ], "main.blood");
+        let main = Path::new("main.blood");
+        assert!(workspace.hover(main, offset).unwrap().contains("fn first"));
+        let read = std::mem::replace(&mut workspace.read, Box::new(|_| None));
+        workspace.read = Box::new(move |path| {
+            if path == Path::new("api.blood") {
+                Some("namespace demo\nfn extra() -> u64 { 42 }\n".to_string())
+            } else {
+                read(path)
+            }
+        });
+        assert!(workspace.hover(main, offset).is_none());
+    }
+
+    #[test]
+    fn rename_refuses_when_a_closed_file_with_references_cannot_be_read() {
+        let (mut workspace, offset) = marked(&[
+            ("api.blood", "namespace demo\nfn ans|wer() -> u64 { 42 }\n"),
+            ("main.blood", "namespace demo\nfn consumer() -> u64 { answer() }\n"),
+        ], "api.blood");
+        let api = Path::new("api.blood");
+        assert_eq!(workspace.rename(api, offset, "result").unwrap().edits.len(), 2);
+        let read = std::mem::replace(&mut workspace.read, Box::new(|_| None));
+        workspace.read = Box::new(move |path| {
+            if path == Path::new("main.blood") {
+                None
+            } else {
+                read(path)
+            }
+        });
+        assert!(workspace.rename(api, offset, "result").is_err());
     }
 
     /// A workspace of `files` with the `|` in `marked_path` removed, and the cursor offset it marked.
@@ -1921,7 +2186,7 @@ mod tests {
         let rename = workspace.rename(path, offset, "amount").unwrap();
         assert!(rename.requires_compiler);
         assert!(!rename.requires_blood_0_0_26);
-        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        let renamed = staged_documents(&workspace, &rename.edits).pop().unwrap().1;
         assert_eq!(renamed,
             "struct Record { value: u64 }\nfn read(record: Record) -> u64 {\n    let Record { value: amount } = record\n    amount\n}\n");
     }
@@ -1934,7 +2199,7 @@ mod tests {
         let rename = workspace.rename(path, offset, "amount").unwrap();
         assert!(rename.requires_compiler);
         assert!(rename.requires_blood_0_0_26);
-        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        let renamed = staged_documents(&workspace, &rename.edits).pop().unwrap().1;
         assert_eq!(renamed,
             "const LIMIT: u64 = 42u64\nenum Wrapped { Item { LIMIT: u64 } }\nfn read(item: Wrapped) -> u64 {\n    let assert Wrapped.Item { LIMIT: amount } = item\n    amount\n}\nfn limit() -> u64 { LIMIT }\n");
     }
@@ -1945,7 +2210,7 @@ mod tests {
             "struct Pair { value: u64 }\nfn f(val|ue: u64) -> Pair { Pair { value } }\n")], "main.blood");
         let rename = workspace.rename(Path::new("main.blood"), offset, "amount").unwrap();
         assert!(rename.requires_compiler);
-        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        let renamed = staged_documents(&workspace, &rename.edits).pop().unwrap().1;
         assert_eq!(renamed,
             "struct Pair { value: u64 }\nfn f(amount: u64) -> Pair { Pair { value: amount } }\n");
     }
@@ -1960,7 +2225,7 @@ mod tests {
         let (workspace, offset) = marked(&[("model.blood", source), ("other.blood", other), ("main.blood", uses)], "model.blood");
         let rename = workspace.rename(model, offset, "amount").unwrap();
         assert!(rename.requires_compiler);
-        let renamed: HashMap<_, _> = workspace.documents_with_edits(&rename.edits).into_iter().collect();
+        let renamed: HashMap<_, _> = staged_documents(&workspace, &rename.edits).into_iter().collect();
         assert_eq!(renamed[model], "namespace model\nenum Reply { Ok { amount: u64 }, Err { value: u64 } }\n");
         assert_eq!(renamed[main], uses.replacen(".Ok { value }", ".Ok { amount: value }", 1));
         assert_eq!(renamed[Path::new("other.blood")], other);
@@ -1985,7 +2250,7 @@ mod tests {
         let (workspace, offset) = marked(&[("model.blood", source), ("main.blood", uses)], "model.blood");
         let rename = workspace.rename(model, offset, "amount").unwrap();
         assert!(rename.requires_compiler);
-        let renamed: HashMap<_, _> = workspace.documents_with_edits(&rename.edits).into_iter().collect();
+        let renamed: HashMap<_, _> = staged_documents(&workspace, &rename.edits).into_iter().collect();
         assert_eq!(renamed[model], "namespace model\nenum Reply { Ok { amount: u64 }, Err { value: u64 } }\n");
         assert_eq!(renamed[main], "fn make(value: u64) -> model.Reply { model.Reply.Ok { amount: value } }\nfn other() -> model.Reply { model.Reply.Err { value: 1u64 } }\nfn read(reply: model.Reply) -> u64 {\n    match reply {\n        model.Reply.Ok { amount: value } => value,\n        model.Reply.Err { value: problem } => problem,\n    }\n}\nfn explicit() -> model.Reply { model.Reply.Ok { amount: 2u64 } }\n");
     }
@@ -2000,7 +2265,7 @@ mod tests {
         ], "model.blood");
         let rename = workspace.rename(Path::new("model.blood"), offset, "amount").unwrap();
         assert!(rename.requires_compiler);
-        let renamed: HashMap<_, _> = workspace.documents_with_edits(&rename.edits).into_iter().collect();
+        let renamed: HashMap<_, _> = staged_documents(&workspace, &rename.edits).into_iter().collect();
         assert_eq!(renamed[Path::new("model.blood")], "namespace model\nstruct Record { amount: u64 }\n");
         assert_eq!(renamed[Path::new("other.blood")], "namespace other\nstruct Record { value: u64 }\n");
         assert_eq!(renamed[path], "fn read(record: model.Record, other: other.Record) -> u64 {\n    let model.Record { amount: value } = record\n    let model.Record { amount: second } = record\n    let other.Record { value: third } = other\n    value + second + third\n}\n");
@@ -2019,7 +2284,7 @@ mod tests {
             "struct Pair { val|ue: u64 }\nfn f(value: u64) -> Pair {\n    let pair = Pair { value }\n    Pair { value: pair.value }\n}\n")], "main.blood");
         let rename = workspace.rename(Path::new("main.blood"), offset, "amount").unwrap();
         assert!(rename.requires_compiler);
-        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        let renamed = staged_documents(&workspace, &rename.edits).pop().unwrap().1;
         assert_eq!(renamed,
             "struct Pair { amount: u64 }\nfn f(value: u64) -> Pair {\n    let pair = Pair { amount: value }\n    Pair { amount: pair.amount }\n}\n");
     }
@@ -2528,7 +2793,8 @@ mod real_sources {
             workspace.load_dir_including_hidden(&sources.join(project));
             let (mut calls, mut resolved) = (0, 0);
             let mut unresolved: HashMap<String, usize> = HashMap::new();
-            for (path, document) in &workspace.documents {
+            for path in workspace.index.keys() {
+                let Some(document) = workspace.document(path) else { continue };
                 let mut stack = vec![document.tree.root_node()];
                 while let Some(node) = stack.pop() {
                     let mut cursor = node.walk();
@@ -2566,11 +2832,9 @@ mod real_sources_timing {
         let root = crate::grammar::legacy_test_sources().join("psychoscript/blood");
         let mut workspace = Workspace::new();
         workspace.load_dir_including_hidden(&root);
-        let (path, document) = workspace
-            .documents
-            .iter()
-            .find(|(p, _)| p.ends_with("psychoscript/src/vm.blood"))
+        let path = workspace.index.keys().find(|p| p.ends_with("psychoscript/src/vm.blood"))
             .expect("vm.blood");
+        let document = workspace.document(path).unwrap();
         let offset = document.text.find("vm_throw_type(").expect("a call");
         let started = std::time::Instant::now();
         let found = workspace.references(path, offset, true);

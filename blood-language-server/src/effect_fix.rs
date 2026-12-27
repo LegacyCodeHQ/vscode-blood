@@ -216,13 +216,9 @@ pub fn propagate(
         diagnostic.range.start.line,
         diagnostic.range.start.character,
     )..document.offset(diagnostic.range.end.line, diagnostic.range.end.character);
-    let (function, initial) = function_edit(path, document, span, row, ty)?;
+    let (function, initial) = function_edit(path, &document, span, row, ty)?;
     let root = project_root(workspace, path)?;
-    let documents = workspace
-        .documents_with_edits(&[])
-        .into_iter()
-        .filter(|(file, _)| file.starts_with(root));
-    let staged = crate::stage_workspace(root, documents).ok()?;
+    let staged = crate::stage_workspace(root, workspace.snapshot(root, &[]).documents()).ok()?;
     let mut changed_signatures = HashSet::from([function]);
     let mut edits = vec![initial];
     let mut pending = HashSet::from([path.to_owned()]);
@@ -260,9 +256,9 @@ pub fn propagate(
             let width = document.text.get(offset..)?.chars().next()?.len_utf8();
             let span = offset..offset + width;
             if bare_call {
-                effect_function(document, call.clone())?;
-                additions.push(insertion(&file, call.end, "?".into()));
-            } else if let Some((function, edit)) = function_edit(&file, document, span, row, ty) {
+                effect_function(&document, call.clone())?;
+                additions.push(insertion(&file, &document, call.end, "?".into()));
+            } else if let Some((function, edit)) = function_edit(&file, &document, span, row, ty) {
                 changed_signatures.insert(function);
                 additions.push(edit);
             }
@@ -325,22 +321,18 @@ fn project_root<'a>(workspace: &'a Workspace, path: &'a Path) -> Option<&'a Path
         .take_while(|dir| dir.starts_with(editor_root));
     ancestors
         .clone()
-        .filter(|dir| workspace.document(&dir.join("workspace.blood")).is_some())
+        .filter(|dir| workspace.contains(&dir.join("workspace.blood")))
         .last()
         .or_else(|| {
             ancestors
                 .into_iter()
-                .find(|dir| workspace.document(&dir.join("package.blood")).is_some())
+                .find(|dir| workspace.contains(&dir.join("package.blood")))
         })
 }
 
-fn insertion(path: &Path, offset: usize, replacement: String) -> SourceEdit {
+fn insertion(path: &Path, document: &Document, offset: usize, replacement: String) -> SourceEdit {
     SourceEdit {
-        target: Target {
-            path: path.to_owned(),
-            start: offset,
-            end: offset,
-        },
+        target: Target::new(path, document, offset, offset),
         replacement,
     }
 }
@@ -364,12 +356,8 @@ fn function_edit(
     }
     let (offset, text) = row_insertion(document, function, body, row, ty)?;
     Some((
-        Target {
-            path: path.to_owned(),
-            start: name.start_byte(),
-            end: name.end_byte(),
-        },
-        insertion(path, offset, text),
+        Target::new(path, document, name.start_byte(), name.end_byte()),
+        insertion(path, document, offset, text),
     ))
 }
 
@@ -453,7 +441,7 @@ fn workspace_action(
     let annotation = "propagate-effect";
     let mut files = BTreeMap::<PathBuf, Vec<_>>::new();
     for edit in edits {
-        let range = crate::location(workspace, &edit.target)?.range;
+        let range = crate::location(&edit.target)?.range;
         files
             .entry(edit.target.path)
             .or_default()
@@ -464,16 +452,14 @@ fn workspace_action(
     }
     let mut changes = Vec::new();
     for (path, edits) in files {
-        let document = workspace.document(&path)?;
-        if document.version.is_none()
-            && fs::read_to_string(&path).ok().as_ref() != Some(&document.text)
-        {
+        let version = workspace.open_version(&path);
+        if version.is_none() && !workspace.unchanged_on_disk(&path) {
             return None;
         }
         changes.push(TextDocumentEdit {
             text_document: OptionalVersionedTextDocumentIdentifier {
                 uri: crate::uri_of(&path)?,
-                version: document.version,
+                version,
             },
             edits,
         });
