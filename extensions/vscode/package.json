@@ -3,7 +3,7 @@
   "displayName": "Blood",
   "description": "Blood language support with compiler diagnostics, code completion, cross-file navigation, and syntax highlighting.",
   "keywords": ["blood", "blood lang", "language server", "syntax highlighting"],
-  "version": "0.0.23",
+  "version": "0.0.24",
   "publisher": "legacycodehq",
   "icon": "images/icon.png",
   "galleryBanner": {

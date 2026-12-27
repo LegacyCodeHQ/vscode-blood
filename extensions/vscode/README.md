@@ -15,7 +15,7 @@ code completion, and cross-file navigation in VS Code.
 
 Basic syntax highlighting is available with either server or with no server
 running. The extension bundles Anomaly's
-[TextMate grammar from Blood v0.0.23](https://github.com/anomalyco/blood/tree/v0.0.23/editors/textmate)
+[TextMate grammar from Blood v0.0.24](https://github.com/anomalyco/blood/tree/v0.0.24/editors/textmate)
 under its [MIT license](syntaxes/LICENSE). When updating it, copy the upstream
 grammar and associated license together and update the version linked here.
 
@@ -55,6 +55,12 @@ Run **Blood: Lint Current File** to see lint findings in Problems, or enable
 `blood.lint.onSave`. Use the editor's Quick Fix menu to remove redundant
 clones or replace retired `.copy()` calls.
 
+To upgrade a Blood project from 0.0.23, update its dependencies with Blood
+0.0.24, then preview source changes with
+`blood rewrite --to 0.0.24 --from 0.0.23`. See the
+[Blood 0.0.24 upgrade notes](https://github.com/anomalyco/blood/releases/tag/v0.0.24#upgrade)
+for how to apply the migration.
+
 ## Save and rename
 
 **Blood: Save Project** saves edited Blood files in the active project.
@@ -92,8 +98,12 @@ VS Code's Extensions view: **…** → **Install from VSIX…**.
 
 ## Releases
 
+When changing the bundled server version, publish its
+`blood-language-server/v<version>` release and wait for the binary archives
+before pushing the extension tag.
+
 The extension's version matches the Blood release it bundles the grammar from
-and is tested with. Pushing a tag such as `vscode/v0.0.23`, matching the version in
+and is tested with. Pushing a tag such as `vscode/v0.0.24`, matching the version in
 `package.json`, runs `.github/workflows/vscode-release.yml`. It tests and
 packages the extension, publishes the package to the VS Code Marketplace as the
 `vscode-marketplace` deployment, through the publisher's Trusted Publishing
@@ -104,7 +114,7 @@ its trusted publisher. It then attaches the package to a GitHub release.
 
 Run [Blood compatibility](../../.github/workflows/blood-compatibility.yml) from
 the repository's Actions tab and enter a published Blood version such as
-`0.0.23`. The extension release workflow also runs this check on the packaged
+`0.0.24`. The extension release workflow also runs this check on the packaged
 VSIX before publishing. It tests both backends on macOS arm64 for cross-file
 definition, hover, and live compiler diagnostics, and reports which server
 handles completion, references, document highlights, and semantic tokens.
@@ -122,5 +132,5 @@ python3 extensions/vscode/test/compatibility/run.py \
   --blood /path/to/extracted/blood \
   --server target/debug/blood-language-server \
   --code "/Applications/Visual Studio Code.app/Contents/MacOS/Code" \
-  --vsix extensions/vscode/build/blood-0.0.23.vsix
+  --vsix extensions/vscode/build/blood-0.0.24.vsix
 ```
