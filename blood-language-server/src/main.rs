@@ -9,8 +9,11 @@ mod semantic;
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
@@ -103,7 +106,8 @@ pub fn capabilities() -> ServerCapabilities {
 fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<dyn Error + Sync + Send>> {
     let capabilities = serde_json::to_value(capabilities())?;
     let params: InitializeParams = serde_json::from_value(connection.initialize(capabilities)?)?;
-    let mut compiler = executable.and_then(|executable| match Compiler::start(executable, &params) {
+    let compiler_executable = executable.map(OsStr::to_os_string);
+    let mut compiler = compiler_executable.as_deref().and_then(|executable| match Compiler::start(executable, &params) {
         Ok(compiler) => Some(compiler),
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -181,13 +185,13 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 let response = if let Some(compiler) = compiler.as_mut().filter(|_| {
                     matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD)
                 }) {
-                    let fallback = handle_request(&workspace, &colors, request.clone(), versioned_edits);
+                    let fallback = handle_request(&workspace, &colors, request.clone(), versioned_edits, compiler_executable.as_deref());
                     match compiler.navigate(request, fallback) {
                         Ok(()) => continue,
                         Err(fallback) => fallback,
                     }
                 } else {
-                    handle_request(&workspace, &colors, request, versioned_edits)
+                    handle_request(&workspace, &colors, request, versioned_edits, compiler_executable.as_deref())
                 };
                 connection.sender.send(Message::Response(response))?;
             }
@@ -230,7 +234,7 @@ fn uri_of(path: &std::path::Path) -> Option<Uri> {
     Uri::from_str(url::Url::from_file_path(path).ok()?.as_str()).ok()
 }
 
-fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, versioned_edits: bool) -> Response {
+fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, versioned_edits: bool, compiler_executable: Option<&OsStr>) -> Response {
     match request.method.as_str() {
         SemanticTokensFullRequest::METHOD => {
             let result = serde_json::from_value::<SemanticTokensParams>(request.params).ok().and_then(|params| {
@@ -330,7 +334,7 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
         Rename::METHOD => {
             let result = serde_json::from_value::<RenameParams>(request.params)
                 .map_err(|_| "Invalid rename request.")
-                .and_then(|params| rename(workspace, params, versioned_edits));
+                .and_then(|params| rename(workspace, params, versioned_edits, compiler_executable));
             match result {
                 Ok(edit) => Response::new_ok(request.id, edit),
                 Err(message) => Response::new_err(request.id, lsp_server::ErrorCode::InvalidRequest as i32, message.into()),
@@ -436,14 +440,18 @@ fn location(workspace: &Workspace, target: &analysis::Target) -> Option<Location
     Some(Location::new(uri_of(&target.path)?, Range::new(Position::new(start_line, start_char), Position::new(end_line, end_char))))
 }
 
-fn rename(workspace: &Workspace, params: RenameParams, versioned: bool) -> Result<WorkspaceEdit, &'static str> {
+fn rename(workspace: &Workspace, params: RenameParams, versioned: bool, compiler_executable: Option<&OsStr>) -> Result<WorkspaceEdit, &'static str> {
     let position = params.text_document_position;
     let path = path_of(&position.text_document.uri).ok_or("Rename requires a file.")?;
     let document = workspace.document(&path).ok_or("Open the Blood file before renaming.")?;
     let offset = document.offset(position.position.line, position.position.character);
-    let targets = workspace.rename(&path, offset, &params.new_name)?;
+    let rename = workspace.rename(&path, offset, &params.new_name)?;
+    if rename.requires_compiler {
+        let executable = compiler_executable.ok_or("This symbol kind requires the Blood compiler to validate the rename.")?;
+        validate_rename(workspace, &path, &rename.targets, &params.new_name, executable)?;
+    }
     let mut by_file: HashMap<PathBuf, Vec<analysis::Target>> = HashMap::new();
-    for target in targets {
+    for target in rename.targets {
         by_file.entry(target.path.clone()).or_default().push(target);
     }
 
@@ -478,6 +486,50 @@ fn rename(workspace: &Workspace, params: RenameParams, versioned: bool) -> Resul
         edit.changes = Some(changes);
     }
     Ok(edit)
+}
+
+static RENAME_VALIDATION_ID: AtomicU64 = AtomicU64::new(0);
+
+struct ValidationDirectory(PathBuf);
+
+impl Drop for ValidationDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn validate_rename(
+    workspace: &Workspace,
+    from: &std::path::Path,
+    edits: &[analysis::Target],
+    replacement: &str,
+    executable: &OsStr,
+) -> Result<(), &'static str> {
+    let root = workspace.validation_root(from).ok_or("Compiler validation requires a workspace folder.")?;
+    let id = RENAME_VALIDATION_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary = std::env::temp_dir().join(format!("blood-language-server-rename-{}-{id}", std::process::id()));
+    fs::create_dir(&temporary).map_err(|_| "Could not create a temporary workspace for rename validation.")?;
+    let temporary = ValidationDirectory(temporary);
+    for (path, text) in workspace.documents_with_edits(edits, replacement) {
+        let relative = path.strip_prefix(root).map_err(|_| "Rename would validate a file outside this workspace folder.")?;
+        let destination = temporary.0.join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|_| "Could not stage the workspace for rename validation.")?;
+        }
+        fs::write(destination, text).map_err(|_| "Could not stage the workspace for rename validation.")?;
+    }
+    let database = temporary.0.join("compiler-db");
+    let output = Command::new(executable)
+        .arg("--db").arg(database)
+        .arg("--no-color")
+        .arg("check").arg(&temporary.0)
+        .current_dir(&temporary.0)
+        .output()
+        .map_err(|_| "Could not start Blood to validate the rename.")?;
+    if !output.status.success() {
+        return Err("Blood rejected the renamed workspace; no edit was applied.");
+    }
+    Ok(())
 }
 
 fn workspace_symbols(workspace: &Workspace, query: &str) -> Vec<SymbolInformation> {
@@ -627,12 +679,40 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     fn request(id: i32, method: &str, params: serde_json::Value) -> Message {
         Message::Request(Request::new(id.into(), method.to_string(), params))
     }
 
     fn notify(method: &str, params: serde_json::Value) -> Message {
         Message::Notification(Notification::new(method.to_string(), params))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expanded_rename_is_checked_in_a_temporary_workspace() {
+        let source = std::env::temp_dir().join(format!("blood-ls-rename-source-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&source);
+        fs::create_dir(&source).unwrap();
+        let source = ValidationDirectory(source.canonicalize().unwrap());
+        let main = source.0.join("main.blood");
+        fs::write(&main, "struct Config {}\nfn make() -> Config { Config {} }\n").unwrap();
+        let mut workspace = Workspace::new();
+        workspace.load_dir(&source.0);
+        let offset = workspace.document(&main).unwrap().text.find("Config").unwrap();
+        let rename = workspace.rename(&main, offset, "Settings").unwrap();
+
+        let validator = source.0.join("validator.sh");
+        fs::write(&validator, "#!/bin/sh\ngrep -q Settings \"$5/main.blood\"\n").unwrap();
+        let mut permissions = fs::metadata(&validator).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&validator, permissions).unwrap();
+        assert!(validate_rename(&workspace, &main, &rename.targets, "Settings", validator.as_os_str()).is_ok());
+
+        fs::write(&validator, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(validate_rename(&workspace, &main, &rename.targets, "Settings", validator.as_os_str()).is_err());
     }
 
     /// Drives the server in memory: initialize, open two files, ask for a definition, shut down.

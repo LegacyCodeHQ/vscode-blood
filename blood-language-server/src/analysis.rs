@@ -107,6 +107,20 @@ pub struct CallSignature {
     pub active_parameter: u32,
 }
 
+/// A verified set of rename locations and whether the expanded symbol kind must also pass a
+/// whole-workspace Blood compiler check before the edit is offered.
+pub struct RenameResult {
+    pub targets: Vec<Target>,
+    pub requires_compiler: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RenameStyle {
+    Lower,
+    Upper,
+    Any,
+}
+
 /// A top-level declaration. `owner` is set for members: a method's type in `fn Teddy.find`, an
 /// enum for its variants, a service for its operations.
 #[derive(Debug, Clone)]
@@ -358,7 +372,7 @@ impl Workspace {
     }
 
     /// Returns the name at the cursor and its unique, supported declaration.
-    fn rename_symbol(&self, path: &Path, offset: usize) -> Option<(Target, Target)> {
+    fn rename_symbol(&self, path: &Path, offset: usize) -> Option<(Target, Target, RenameStyle, bool)> {
         let document = self.document(path)?;
         let node = name_at(document, offset)?;
         if node.kind() != "identifier" || document.tree.root_node().has_error() {
@@ -370,43 +384,72 @@ impl Workspace {
         let home = self.document(&declaration.path)?;
         let binding = name_at(home, declaration.start)?;
         let owner = binding_owner(binding).or_else(|| binding.parent())?;
-        let supported = match owner.kind() {
-            "fn_item" => owner.parent().is_some_and(|item| item.kind() == "source_file")
-                && declaration_names(owner).len() == 1,
-            "parameter" | "closure_parameter" | "loop_state" => true,
+        let support = match owner.kind() {
+            "fn_item" if owner.parent().is_some_and(|item| item.kind() == "source_file")
+                && declaration_names(owner).len() == 1 => Some((RenameStyle::Lower, false)),
+            "fn_item" if owner.parent().is_some_and(|item| matches!(item.kind(), "trait_item" | "service_item")) => {
+                Some((RenameStyle::Lower, true))
+            }
+            "parameter" | "closure_parameter" | "loop_state" => Some((RenameStyle::Lower, false)),
             "let_statement" => owner.child_by_field_name("pattern")
-                .and_then(dotted_names).is_some_and(|names| names == [binding]),
-            _ => false,
+                .and_then(dotted_names).is_some_and(|names| names == [binding])
+                .then_some((RenameStyle::Lower, false)),
+            "struct_item" | "enum_item" | "trait_item" | "service_item" | "layer_item" | "variant" => {
+                Some((RenameStyle::Upper, true))
+            }
+            "const_item" if owner.parent().is_some_and(|item| item.kind() == "source_file") => {
+                Some((RenameStyle::Any, true))
+            }
+            _ => None,
         };
-        supported.then(|| (target(path, node), declaration.clone()))
+        support.map(|(style, requires_compiler)| (target(path, node), declaration.clone(), style, requires_compiler))
     }
 
     pub fn prepare_rename(&self, path: &Path, offset: usize) -> Option<Target> {
-        self.rename_symbol(path, offset).map(|(selection, _)| selection)
+        self.rename_symbol(path, offset).map(|(selection, _, _, _)| selection)
     }
 
-    pub fn rename(&self, path: &Path, offset: usize, new_name: &str) -> Result<Vec<Target>, &'static str> {
-        let (selection, declaration) = self.rename_symbol(path, offset)
-            .ok_or("Choose a uniquely resolved local binding, parameter, or top-level function.")?;
+    pub fn rename(&self, path: &Path, offset: usize, new_name: &str) -> Result<RenameResult, &'static str> {
+        let (selection, declaration, style, requires_compiler) = self.rename_symbol(path, offset)
+            .ok_or("Choose a uniquely resolved local, function, type, constant, trait, service, layer, or operation.")?;
         let mut chars = new_name.bytes();
-        if !chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        let valid_start = chars.next().is_some_and(|c| match style {
+            RenameStyle::Lower => c.is_ascii_lowercase(),
+            RenameStyle::Upper => c.is_ascii_uppercase(),
+            RenameStyle::Any => c.is_ascii_alphabetic(),
+        });
+        if !valid_start
             || !chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
         {
-            return Err("Enter a Blood identifier beginning with a lowercase letter.");
+            return Err(match style {
+                RenameStyle::Lower => "Enter a Blood identifier beginning with a lowercase letter.",
+                RenameStyle::Upper => "Enter a Blood type name beginning with an uppercase letter.",
+                RenameStyle::Any => "Enter a Blood identifier beginning with a letter.",
+            });
         }
-        // Check the proposed name in both declaration and expression positions.
-        let probe = Document::parse(format!("fn {new_name}() {{ let {new_name} = 0; {new_name} }}"));
+        let probe_text = match style {
+            RenameStyle::Lower => format!("fn {new_name}() {{ let {new_name} = 0; {new_name} }}"),
+            RenameStyle::Upper => format!("struct {new_name} {{}}\nfn consume(x: {new_name}) -> {new_name} {{ x }}"),
+            RenameStyle::Any => format!("const {new_name}: u64 = 0u64\nfn use_name() -> u64 {{ {new_name} }}"),
+        };
+        let probe = Document::parse(probe_text);
         let example = probe.tree.root_node();
+        let mut names = vec![example];
+        let mut occurrences = 0;
+        while let Some(candidate) = names.pop() {
+            if is_name(candidate) && probe.text_of(candidate) == new_name {
+                occurrences += 1;
+            }
+            names.extend(candidate.named_children(&mut candidate.walk()));
+        }
         if example.has_error()
-            || name_at(&probe, 3).is_none_or(|name| probe.text_of(name) != new_name)
-            || name_at(&probe, probe.text.rfind(new_name).expect("probe contains the name"))
-                .is_none_or(|name| probe.text_of(name) != new_name)
+            || occurrences < 2
         {
             return Err("The proposed name is reserved in Blood.");
         }
         let selected_document = self.document(path).expect("indexed selection");
         if selected_document.text[selection.start..selection.end] == *new_name {
-            return Ok(vec![]);
+            return Ok(RenameResult { targets: vec![], requires_compiler: false });
         }
 
         for document in self.documents.values() {
@@ -419,7 +462,17 @@ impl Workspace {
             }
         }
 
-        let affected = self.references(path, offset, true);
+        let mut affected = self.references(path, offset, true);
+        let implementation_declarations = if requires_compiler {
+            self.implementations(path, offset)
+        } else {
+            vec![]
+        };
+        for implementation in &implementation_declarations {
+            if !affected.contains(implementation) {
+                affected.push(implementation.clone());
+            }
+        }
         if !affected.contains(&declaration) || !affected.contains(&selection) {
             return Err("Could not verify every rename location.");
         }
@@ -428,8 +481,14 @@ impl Workspace {
         for edit in &affected {
             let document = self.document(&edit.path).expect("indexed rename location");
             let node = name_at(document, edit.start).ok_or("Could not verify a rename location.")?;
+            if implementation_declarations.contains(edit) {
+                if document.tree.root_node().has_error() || node.kind() != "identifier" {
+                    return Err("An implementation member needs a manual edit.");
+                }
+                continue;
+            }
             if document.tree.root_node().has_error() || node.kind() != "identifier"
-                || node.parent().is_some_and(|p| matches!(p.kind(), "field_initializer" | "argument" | "type_segment"))
+                || !requires_compiler && node.parent().is_some_and(|p| matches!(p.kind(), "field_initializer" | "argument" | "type_segment"))
                 || self.resolve(&declarations, &edit.path, document, node) != [declaration.clone()]
             {
                 return Err("An affected use is ambiguous or needs a manual edit.");
@@ -446,7 +505,23 @@ impl Workspace {
                 }
             }
         }
-        Ok(affected)
+        Ok(RenameResult { targets: affected, requires_compiler })
+    }
+
+    pub fn validation_root(&self, path: &Path) -> Option<&Path> {
+        self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count()).map(PathBuf::as_path)
+    }
+
+    pub fn documents_with_edits(&self, edits: &[Target], replacement: &str) -> Vec<(PathBuf, String)> {
+        self.documents.iter().map(|(path, document)| {
+            let mut text = document.text.clone();
+            let mut ranges: Vec<_> = edits.iter().filter(|edit| edit.path == *path).map(|edit| edit.start..edit.end).collect();
+            ranges.sort_by_key(|range| std::cmp::Reverse(range.start));
+            for range in ranges {
+                text.replace_range(range, replacement);
+            }
+            (path.clone(), text)
+        }).collect()
     }
 
     pub fn can_edit_from(&self, from: &Path, destination: &Path) -> bool {
@@ -1318,9 +1393,11 @@ mod tests {
         ];
         let (workspace, offset) = marked(&files, "main.blood");
         let path = Path::new("main.blood");
-        let edits = workspace.rename(path, offset, "result").unwrap();
-        assert_eq!(edits.len(), 2);
-        assert!(edits.iter().any(|edit| edit.path == Path::new("api.blood")));
+        let rename = workspace.rename(path, offset, "result").unwrap();
+        assert!(!rename.requires_compiler);
+        assert_eq!(rename.targets.len(), 2);
+        assert!(rename.targets.iter().any(|edit| edit.path == Path::new("api.blood")));
+        assert!(workspace.rename(path, offset, "x").is_ok());
         assert!(workspace.rename(path, offset, "f").is_err());
         assert!(workspace.rename(path, offset, "if").is_err());
     }
@@ -1330,6 +1407,32 @@ mod tests {
         let (workspace, offset) = marked(&[("main.blood",
             "struct Pair { value: u64 }\nfn f(val|ue: u64) -> Pair { Pair { value } }\n")], "main.blood");
         assert!(workspace.rename(Path::new("main.blood"), offset, "amount").is_err());
+    }
+
+    #[test]
+    fn expanded_rename_covers_types_and_service_implementations() {
+        let type_files = [
+            ("model.blood", "struct Con|fig {}\n"),
+            ("main.blood", "fn load(value: Config) -> Config { value }\n"),
+        ];
+        let (workspace, offset) = marked(&type_files, "model.blood");
+        let rename = workspace.rename(Path::new("model.blood"), offset, "Settings").unwrap();
+        assert!(rename.requires_compiler);
+        assert_eq!(rename.targets.len(), 3);
+        assert!(workspace.rename(Path::new("model.blood"), offset, "settings").is_err());
+
+        let service_files = [
+            ("api.blood", "service Clock { fn no|w() -> u64; }\nfn read() -> u64 needs { Clock } { Clock.now() }\n"),
+            ("layer.blood", "layer TestClock: Clock { fn now() -> u64 { 1u64 } }\n"),
+        ];
+        let (workspace, offset) = marked(&service_files, "api.blood");
+        let rename = workspace.rename(Path::new("api.blood"), offset, "read_time").unwrap();
+        assert!(rename.requires_compiler);
+        assert_eq!(rename.targets.len(), 3);
+        assert!(rename.targets.iter().any(|target| {
+            workspace.document(&target.path).is_some_and(|document| &document.text[target.start..target.end] == "now")
+                && target.path == Path::new("layer.blood")
+        }));
     }
 
     #[test]

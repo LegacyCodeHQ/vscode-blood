@@ -68,9 +68,12 @@ for how to apply the migration.
 ## Save and rename
 
 **Blood: Save Project** saves edited Blood files in the active project.
-With the standalone server, use **Rename Symbol** (F2) on a uniquely
-resolved local binding, parameter, or top-level function. The server refuses
-ambiguous references, conflicting names, and edits outside the workspace folder.
+With the standalone server, use **Rename Symbol** (F2) on uniquely resolved
+locals, functions, types, enum variants, constants, traits, services, layers,
+and trait or service operations. Expanded workspace renames require the Blood
+compiler: the server applies them to a temporary copy and returns the edit only
+when `blood check` succeeds. It refuses ambiguous references, conflicting names,
+and edits outside the workspace folder.
 
 ## Debugging
 
