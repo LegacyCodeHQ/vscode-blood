@@ -8,6 +8,7 @@ code completion, and cross-file navigation in VS Code.
 - Complete names and members of types defined in your workspace with the
   standalone language server.
 - See inferred workspace types beside unannotated local bindings.
+- Inspect function parameters and the active argument while writing a call.
 - Catch compiler errors as you edit when the Blood compiler is installed.
 - Run tests from Test Explorer, apply lint quick fixes, and debug Blood
   programs with source breakpoints on macOS and Linux.

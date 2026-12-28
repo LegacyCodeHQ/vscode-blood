@@ -97,6 +97,15 @@ pub struct TypeHint {
     pub label: String,
 }
 
+/// A callable's signature and the parameter selected at a call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSignature {
+    pub label: String,
+    pub parameters: Vec<String>,
+    pub documentation: Option<String>,
+    pub active_parameter: u32,
+}
+
 /// A top-level declaration. `owner` is set for members: a method's type in `fn Teddy.find`, an
 /// enum for its variants, a service for its operations.
 #[derive(Debug, Clone)]
@@ -469,6 +478,48 @@ impl Workspace {
         }
         hints.sort_by_key(|hint| hint.offset);
         hints
+    }
+
+    /// The signature of the call surrounding `offset` and its active argument.
+    pub fn signature_help(&self, path: &Path, offset: usize) -> Option<CallSignature> {
+        let document = self.documents.get(path)?;
+        let root = document.tree.root_node();
+        let at = offset.min(document.text.len());
+        let mut node = root.descendant_for_byte_range(at.saturating_sub(1), at)?;
+        while !matches!(node.kind(), "call_expr" | "generic_call_expr") {
+            node = node.parent()?;
+        }
+        let function = node.child_by_field_name("function")?;
+        if at < function.end_byte() {
+            return None;
+        }
+        let name = dotted_names(function)?.pop()?;
+        let declarations = self.declarations();
+        let target = self.resolve(&declarations, path, document, name).into_iter().next()?;
+        let home = self.documents.get(&target.path)?;
+        let declared_name = name_at(home, target.start)?;
+        let item = binding_owner(declared_name).or_else(|| declared_name.parent())?;
+        if item.kind() != "fn_item" {
+            return None;
+        }
+        let params = item.child_by_field_name("parameters")
+            .or_else(|| named_children(item).into_iter().find(|child| child.kind() == "parameters"))?;
+        let parameters: Vec<String> = named_children(params).into_iter()
+            .filter(|parameter| parameter.kind() == "parameter")
+            .map(|parameter| one_line(home.text_of(parameter)))
+            .collect();
+        let arguments: Vec<Node> = named_children(node).into_iter()
+            .filter(|argument| argument.kind() == "argument")
+            .collect();
+        let active = arguments.iter().take_while(|argument| argument.end_byte() < at).count();
+        let active_parameter = active.min(parameters.len().saturating_sub(1)) as u32;
+        let docs = doc_comment(home, item);
+        Some(CallSignature {
+            label: signature(home, item),
+            parameters,
+            documentation: (!docs.is_empty()).then_some(docs),
+            active_parameter,
+        })
     }
 
     fn resolve(&self, declarations: &[Declaration], path: &Path, document: &Document, node: Node) -> Vec<Target> {
@@ -1308,6 +1359,25 @@ mod tests {
         );
         let loaded = main.find("loaded").unwrap();
         assert_eq!(w.type_hints(Path::new("main.blood"), loaded, loaded + 6), [hints[1].clone()]);
+    }
+
+    #[test]
+    fn shows_a_call_signature_and_tracks_the_active_parameter() {
+        let api = "/// Renders a value.\nfn render(path: str, count: u64) -> str {}\n";
+        let main = "fn f() {\n    render(\"x\", count: 2)\n}\n";
+        let w = workspace(&[("api.blood", api), ("main.blood", main)]);
+        let second = main.find("count: 2").unwrap() + 2;
+        assert_eq!(w.signature_help(Path::new("main.blood"), second), Some(CallSignature {
+            label: "fn render(path: str, count: u64) -> str".to_string(),
+            parameters: vec!["path: str".to_string(), "count: u64".to_string()],
+            documentation: Some("Renders a value.".to_string()),
+            active_parameter: 1,
+        }));
+        assert_eq!(w.signature_help(Path::new("main.blood"), main.find("\"x\"").unwrap()), Some(CallSignature {
+            active_parameter: 0,
+            ..w.signature_help(Path::new("main.blood"), second).unwrap()
+        }));
+        assert!(w.signature_help(Path::new("main.blood"), main.find("fn f").unwrap()).is_none());
     }
 
     #[test]

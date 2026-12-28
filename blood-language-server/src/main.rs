@@ -16,14 +16,14 @@ use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
     Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
-    SemanticTokensFullRequest, WorkspaceSymbolRequest,
+    SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, DocumentHighlight,
+    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, DocumentHighlight, Documentation,
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
-    SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+    ParameterInformation, ParameterLabel, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
-    DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
+    DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
     DocumentChanges, OptionalVersionedTextDocumentIdentifier, RenameOptions, RenameParams, SaveOptions,
     TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncOptions, TextEdit, WorkspaceEdit,
 };
@@ -83,6 +83,11 @@ pub fn capabilities() -> ServerCapabilities {
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions { trigger_characters: Some(vec![".".to_string()]), ..CompletionOptions::default() }),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![",".to_string()]),
+            ..SignatureHelpOptions::default()
+        }),
         semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
             legend: semantic::legend(),
             full: Some(SemanticTokensFullOptions::Bool(true)),
@@ -261,6 +266,29 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
                         data: None,
                     }
                 }).collect::<Vec<_>>())
+            });
+            Response::new_ok(request.id, result)
+        }
+        SignatureHelpRequest::METHOD => {
+            let result = serde_json::from_value::<SignatureHelpParams>(request.params).ok().and_then(|params| {
+                let position = params.text_document_position_params;
+                let path = path_of(&position.text_document.uri)?;
+                let offset = workspace.document(&path)?.offset(position.position.line, position.position.character);
+                let signature = workspace.signature_help(&path, offset)?;
+                let active_parameter = signature.active_parameter;
+                Some(SignatureHelp {
+                    signatures: vec![SignatureInformation {
+                        label: signature.label,
+                        documentation: signature.documentation.map(Documentation::String),
+                        parameters: Some(signature.parameters.into_iter().map(|label| ParameterInformation {
+                            label: ParameterLabel::Simple(label),
+                            documentation: None,
+                        }).collect()),
+                        active_parameter: Some(active_parameter),
+                    }],
+                    active_signature: Some(0),
+                    active_parameter: Some(active_parameter),
+                })
             });
             Response::new_ok(request.id, result)
         }
@@ -581,6 +609,7 @@ mod tests {
         assert_eq!(init["capabilities"]["workspaceSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["foldingRangeProvider"], json!(true));
         assert_eq!(init["capabilities"]["inlayHintProvider"], json!(true));
+        assert_eq!(init["capabilities"]["signatureHelpProvider"]["triggerCharacters"], json!(["(", ","]));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["full"], json!(true));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"][0], json!("keyword"));
         client.sender.send(notify("initialized", json!({}))).unwrap();
@@ -612,6 +641,15 @@ mod tests {
         let Message::Response(found) = client.receiver.recv().unwrap() else { panic!("expected a response") };
         assert_eq!(found.response_result.unwrap(), json!([{ "uri": native,
             "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 5 } } }]));
+
+        client.sender.send(request(14, "textDocument/signatureHelp", json!({
+            "textDocument": { "uri": main }, "position": { "line": 2, "character": 8 }
+        }))).unwrap();
+        let Message::Response(help) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        let help = help.response_result.unwrap();
+        assert_eq!(help["activeParameter"], 0);
+        assert_eq!(help["signatures"][0]["label"], "fn ok(rc: i32) needs { Sys } fails { Problem }");
+        assert_eq!(help["signatures"][0]["parameters"][0]["label"], "rc: i32");
 
         client.sender.send(request(4, "textDocument/references", json!({
             "textDocument": { "uri": native }, "position": { "line": 1, "character": 3 },

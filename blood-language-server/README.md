@@ -18,6 +18,8 @@ It indexes every `.blood` file in the workspace and supports:
   field's type, and the `///` doc comment above the declaration.
 - Inlay hints: show inferred types for simple local bindings whose value is a
   workspace struct literal or a call with a known return type.
+- Signature help: show a workspace function or method's parameters and select
+  the active argument while writing a call.
 - Find references: every use of a name that resolves to the same declaration,
   across the workspace for top-level names and within scope for locals.
 - Rename Symbol: preview edits to uniquely resolved locals, parameters, and
