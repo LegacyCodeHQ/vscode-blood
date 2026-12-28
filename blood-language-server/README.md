@@ -16,6 +16,8 @@ It indexes every `.blood` file in the workspace and supports:
   and local variables, parameters and pattern bindings.
 - Hover: a function's signature, a type or constant's declaration, a local's or
   field's type, and the `///` doc comment above the declaration.
+- Inlay hints: show inferred types for simple local bindings whose value is a
+  workspace struct literal or a call with a known return type.
 - Find references: every use of a name that resolves to the same declaration,
   across the workspace for top-level names and within scope for locals.
 - Rename Symbol: preview edits to uniquely resolved locals, parameters, and

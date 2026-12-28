@@ -15,7 +15,7 @@ use std::str::FromStr;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, PrepareRenameRequest, References, Rename, Request as _,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
     SemanticTokensFullRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
@@ -23,7 +23,7 @@ use lsp_types::{
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
-    DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
+    DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
     DocumentChanges, OptionalVersionedTextDocumentIdentifier, RenameOptions, RenameParams, SaveOptions,
     TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncOptions, TextEdit, WorkspaceEdit,
 };
@@ -81,6 +81,7 @@ pub fn capabilities() -> ServerCapabilities {
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions { trigger_characters: Some(vec![".".to_string()]), ..CompletionOptions::default() }),
         semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
             legend: semantic::legend(),
@@ -239,6 +240,28 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
         }
         HoverRequest::METHOD => {
             let result = serde_json::from_value::<HoverParams>(request.params).ok().and_then(|params| hover(workspace, params));
+            Response::new_ok(request.id, result)
+        }
+        InlayHintRequest::METHOD => {
+            let result = serde_json::from_value::<InlayHintParams>(request.params).ok().and_then(|params| {
+                let path = path_of(&params.text_document.uri)?;
+                let document = workspace.document(&path)?;
+                let start = document.offset(params.range.start.line, params.range.start.character);
+                let end = document.offset(params.range.end.line, params.range.end.character);
+                Some(workspace.type_hints(&path, start, end).into_iter().map(|hint| {
+                    let (line, character) = document.position(hint.offset);
+                    InlayHint {
+                        position: Position::new(line, character),
+                        label: InlayHintLabel::String(hint.label),
+                        kind: Some(InlayHintKind::TYPE),
+                        text_edits: None,
+                        tooltip: None,
+                        padding_left: None,
+                        padding_right: None,
+                        data: None,
+                    }
+                }).collect::<Vec<_>>())
+            });
             Response::new_ok(request.id, result)
         }
         Completion::METHOD => {
@@ -557,6 +580,7 @@ mod tests {
         assert_eq!(init["capabilities"]["documentSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["workspaceSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["foldingRangeProvider"], json!(true));
+        assert_eq!(init["capabilities"]["inlayHintProvider"], json!(true));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["full"], json!(true));
         assert_eq!(init["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"][0], json!("keyword"));
         client.sender.send(notify("initialized", json!({}))).unwrap();
@@ -569,6 +593,19 @@ mod tests {
         client.sender.send(notify("textDocument/didOpen", json!({ "textDocument": {
             "uri": main, "languageId": "blood", "version": 1,
             "text": "namespace thorn;\nfn main() {\n    ok(fd)?\n}\n" } }))).unwrap();
+
+        let hinted = "file:///work/hinted.blood";
+        client.sender.send(notify("textDocument/didOpen", json!({ "textDocument": {
+            "uri": hinted, "languageId": "blood", "version": 1,
+            "text": "struct Config {}\nfn make() -> Config {}\nfn f() { let config = make() }\n" } }))).unwrap();
+        client.sender.send(request(3, "textDocument/inlayHint", json!({
+            "textDocument": { "uri": hinted },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 3, "character": 0 } }
+        }))).unwrap();
+        let Message::Response(hints) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        assert_eq!(hints.response_result.unwrap(), json!([{
+            "position": { "line": 2, "character": 19 }, "label": ": Config", "kind": 1
+        }]));
 
         client.sender.send(request(2, "textDocument/definition", json!({
             "textDocument": { "uri": main }, "position": { "line": 2, "character": 5 } }))).unwrap();

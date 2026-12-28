@@ -90,6 +90,13 @@ pub struct Completion {
     pub detail: Option<String>,
 }
 
+/// An inferred type to display after a binding name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeHint {
+    pub offset: usize,
+    pub label: String,
+}
+
 /// A top-level declaration. `owner` is set for members: a method's type in `fn Teddy.find`, an
 /// enum for its variants, a service for its operations.
 #[derive(Debug, Clone)]
@@ -433,6 +440,35 @@ impl Workspace {
             text.push_str(&docs);
         }
         Some(text)
+    }
+
+    /// Inferred types for simple, unannotated `let` bindings in the requested byte range.
+    pub fn type_hints(&self, path: &Path, start: usize, end: usize) -> Vec<TypeHint> {
+        let Some(document) = self.documents.get(path) else { return vec![] };
+        let declarations = self.declarations();
+        let mut hints = Vec::new();
+        let mut stack = vec![document.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            stack.extend(node.named_children(&mut node.walk()));
+            if !matches!(node.kind(), "let_statement" | "let_member")
+                || node.child_by_field_name("type").is_some()
+            {
+                continue;
+            }
+            let Some(pattern) = node.child_by_field_name("pattern").or_else(|| node.child_by_field_name("name")) else {
+                continue;
+            };
+            let Some(names) = dotted_names(pattern) else { continue };
+            let [name] = names.as_slice() else { continue };
+            if name.end_byte() <= start || name.start_byte() >= end {
+                continue;
+            }
+            if let Some(ty) = type_of_let(document, *name, &declarations) {
+                hints.push(TypeHint { offset: name.end_byte(), label: format!(": {ty}") });
+            }
+        }
+        hints.sort_by_key(|hint| hint.offset);
+        hints
     }
 
     fn resolve(&self, declarations: &[Declaration], path: &Path, document: &Document, node: Node) -> Vec<Target> {
@@ -1256,6 +1292,22 @@ mod tests {
     fn takes_an_untyped_let_type_from_its_value() {
         let main = "fn f() {\n    let c = Config { root: \"\", offline: false }\n    c.|\n}\n";
         assert_eq!(completions(&[("model.blood", MODEL), ("main.blood", main)], "main.blood"), ["load:Method", "offline:Field", "root:Field"]);
+    }
+
+    #[test]
+    fn suggests_inlay_types_only_for_inferred_simple_bindings() {
+        let main = "fn f() {\n    let made = Config { root: \"\", offline: false }\n    let loaded = Config.load(\"x\")\n    let written: Config = made\n    let (left, right) = pair\n}\n";
+        let w = workspace(&[("model.blood", MODEL), ("main.blood", main)]);
+        let hints = w.type_hints(Path::new("main.blood"), 0, main.len());
+        assert_eq!(
+            hints,
+            [
+                TypeHint { offset: main.find("made").unwrap() + "made".len(), label: ": Config".to_string() },
+                TypeHint { offset: main.find("loaded").unwrap() + "loaded".len(), label: ": Config".to_string() },
+            ]
+        );
+        let loaded = main.find("loaded").unwrap();
+        assert_eq!(w.type_hints(Path::new("main.blood"), loaded, loaded + 6), [hints[1].clone()]);
     }
 
     #[test]
