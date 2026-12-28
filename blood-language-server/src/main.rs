@@ -15,11 +15,11 @@ use std::str::FromStr;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, GotoTypeDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, GotoImplementation, GotoTypeDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
     SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, DocumentHighlight, Documentation,
+    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, DocumentHighlight, Documentation, ImplementationProviderCapability,
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     ParameterInformation, ParameterLabel, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TypeDefinitionProviderCapability, Uri,
@@ -75,6 +75,7 @@ pub fn capabilities() -> ServerCapabilities {
         })),
         definition_provider: Some(OneOf::Left(true)),
         type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
+        implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
         references_provider: Some(OneOf::Left(true)),
         rename_provider: Some(OneOf::Right(RenameOptions { prepare_provider: Some(true), work_done_progress_options: Default::default() })),
         document_highlight_provider: Some(OneOf::Left(true)),
@@ -250,6 +251,12 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
                 .and_then(|params| type_definition(workspace, params));
             Response::new_ok(request.id, result)
         }
+        GotoImplementation::METHOD => {
+            let result = serde_json::from_value::<GotoDefinitionParams>(request.params)
+                .ok()
+                .and_then(|params| implementation(workspace, params));
+            Response::new_ok(request.id, result)
+        }
         HoverRequest::METHOD => {
             let result = serde_json::from_value::<HoverParams>(request.params).ok().and_then(|params| hover(workspace, params));
             Response::new_ok(request.id, result)
@@ -410,6 +417,18 @@ fn type_definition(workspace: &Workspace, params: GotoDefinitionParams) -> Optio
     (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
 }
 
+fn implementation(workspace: &Workspace, params: GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
+    let position = params.text_document_position_params;
+    let path = path_of(&position.text_document.uri)?;
+    let document = workspace.document(&path)?;
+    let offset = document.offset(position.position.line, position.position.character);
+    let locations: Vec<Location> = workspace.implementations(&path, offset)
+        .into_iter()
+        .filter_map(|target| location(workspace, &target))
+        .collect();
+    (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
+}
+
 fn location(workspace: &Workspace, target: &analysis::Target) -> Option<Location> {
     let document = workspace.document(&target.path)?;
     let (start_line, start_char) = document.position(target.start);
@@ -487,6 +506,7 @@ fn symbol(workspace: &Workspace, item: analysis::Declaration) -> Option<SymbolIn
         analysis::Kind::Method => SymbolKind::METHOD,
         analysis::Kind::Struct => SymbolKind::STRUCT,
         analysis::Kind::Enum => SymbolKind::ENUM,
+        analysis::Kind::Trait => SymbolKind::INTERFACE,
         analysis::Kind::EnumMember => SymbolKind::ENUM_MEMBER,
         analysis::Kind::Constant => SymbolKind::CONSTANT,
         analysis::Kind::Service => SymbolKind::INTERFACE,
@@ -559,6 +579,7 @@ fn completions(workspace: &Workspace, params: CompletionParams) -> Vec<Completio
                 analysis::Kind::Method => CompletionItemKind::METHOD,
                 analysis::Kind::Struct => CompletionItemKind::STRUCT,
                 analysis::Kind::Enum => CompletionItemKind::ENUM,
+                analysis::Kind::Trait => CompletionItemKind::INTERFACE,
                 analysis::Kind::EnumMember => CompletionItemKind::ENUM_MEMBER,
                 analysis::Kind::Constant => CompletionItemKind::CONSTANT,
                 analysis::Kind::Service => CompletionItemKind::INTERFACE,
@@ -625,6 +646,7 @@ mod tests {
         let init = init.response_result.unwrap();
         assert_eq!(init["capabilities"]["definitionProvider"], json!(true));
         assert_eq!(init["capabilities"]["typeDefinitionProvider"], json!(true));
+        assert_eq!(init["capabilities"]["implementationProvider"], json!(true));
         assert_eq!(init["capabilities"]["documentSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["workspaceSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["foldingRangeProvider"], json!(true));
@@ -662,6 +684,17 @@ mod tests {
         let Message::Response(type_found) = client.receiver.recv().unwrap() else { panic!("expected a response") };
         assert_eq!(type_found.response_result.unwrap(), json!([{ "uri": hinted,
             "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 13 } } }]));
+
+        let implemented = "file:///work/implemented.blood";
+        client.sender.send(notify("textDocument/didOpen", json!({ "textDocument": {
+            "uri": implemented, "languageId": "blood", "version": 1,
+            "text": "trait Show {}\nstruct Config {}\nimpl Show for Config {}\n" } }))).unwrap();
+        client.sender.send(request(16, "textDocument/implementation", json!({
+            "textDocument": { "uri": implemented }, "position": { "line": 0, "character": 7 }
+        }))).unwrap();
+        let Message::Response(implemented_by) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        assert_eq!(implemented_by.response_result.unwrap(), json!([{ "uri": implemented,
+            "range": { "start": { "line": 2, "character": 14 }, "end": { "line": 2, "character": 20 } } }]));
 
         client.sender.send(request(2, "textDocument/definition", json!({
             "textDocument": { "uri": main }, "position": { "line": 2, "character": 5 } }))).unwrap();

@@ -74,6 +74,7 @@ pub enum Kind {
     Method,
     Struct,
     Enum,
+    Trait,
     EnumMember,
     Constant,
     Service,
@@ -205,7 +206,7 @@ impl Workspace {
         for target in resolved {
             let declaration = declarations.iter().find(|declaration| declaration.target == target);
             if let Some(declaration) = declaration
-                && matches!(declaration.kind, Kind::Struct | Kind::Enum | Kind::Service | Kind::Layer)
+                && matches!(declaration.kind, Kind::Struct | Kind::Enum | Kind::Trait | Kind::Service | Kind::Layer)
             {
                 if !found.contains(&declaration.target) {
                     found.push(declaration.target.clone());
@@ -221,10 +222,89 @@ impl Workspace {
             let Some(type_name) = type_text.as_deref().and_then(type_head_name) else { continue };
             for type_declaration in declarations.iter().filter(|declaration| {
                 declaration.name == type_name
-                    && matches!(declaration.kind, Kind::Struct | Kind::Enum | Kind::Service | Kind::Layer)
+                    && matches!(declaration.kind, Kind::Struct | Kind::Enum | Kind::Trait | Kind::Service | Kind::Layer)
             }) {
                 if !found.contains(&type_declaration.target) {
                     found.push(type_declaration.target.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Implementations of the trait, service, operation, or concrete type at `offset`.
+    pub fn implementations(&self, path: &Path, offset: usize) -> Vec<Target> {
+        let Some(document) = self.documents.get(path) else { return vec![] };
+        let Some(node) = name_at(document, offset) else { return vec![] };
+        let declarations = self.declarations();
+        let resolved = self.resolve(&declarations, path, document, node);
+        let mut queries = Vec::new();
+        for target in resolved {
+            let Some(declaration) = declarations.iter().find(|declaration| declaration.target == target) else { continue };
+            let owner_kind = declaration.owner.as_deref().and_then(|owner| {
+                declarations.iter().find(|candidate| candidate.owner.is_none() && candidate.name == owner).map(|candidate| candidate.kind)
+            });
+            match declaration.kind {
+                Kind::Trait => queries.push(("trait", declaration.name.as_str(), None)),
+                Kind::Service => queries.push(("service", declaration.name.as_str(), None)),
+                Kind::Method | Kind::Constant if owner_kind == Some(Kind::Trait) => {
+                    queries.push(("trait", declaration.owner.as_deref().unwrap(), Some(declaration.name.as_str())));
+                }
+                Kind::Method if owner_kind == Some(Kind::Service) => {
+                    queries.push(("service", declaration.owner.as_deref().unwrap(), Some(declaration.name.as_str())));
+                }
+                Kind::Struct | Kind::Enum => queries.push(("type", declaration.name.as_str(), None)),
+                _ => {}
+            }
+        }
+
+        let mut found = Vec::new();
+        for (other_path, other) in &self.documents {
+            for item in named_children(other.tree.root_node()) {
+                match item.kind() {
+                    "impl_item" => {
+                        let (Some(trait_path), Some(implemented_type)) =
+                            (item.child_by_field_name("trait"), item.child_by_field_name("type")) else { continue };
+                        let Some(trait_name) = type_path_name(trait_path) else { continue };
+                        let Some(type_name) = nominal_type_name(implemented_type) else { continue };
+                        for (kind, name, member) in &queries {
+                            let target_node = match *kind {
+                                "trait" if other.text_of(trait_name) == *name => member
+                                    .and_then(|member| implementation_member(other, item, member))
+                                    .or((member.is_none()).then_some(type_name)),
+                                "type" if other.text_of(type_name) == *name => Some(trait_name),
+                                _ => None,
+                            };
+                            if let Some(target_node) = target_node {
+                                let candidate = target(other_path, target_node);
+                                if !found.contains(&candidate) {
+                                    found.push(candidate);
+                                }
+                            }
+                        }
+                    }
+                    "layer_item" => {
+                        let Some(layer_name) = declaration_names(item).last().copied() else { continue };
+                        let services: Vec<Node> = item.children_by_field_name("service", &mut item.walk()).collect();
+                        for service in services {
+                            let Some(service_name) = type_path_name(service) else { continue };
+                            for (kind, name, member) in &queries {
+                                if *kind != "service" || other.text_of(service_name) != *name {
+                                    continue;
+                                }
+                                let target_node = member
+                                    .and_then(|member| implementation_member(other, item, member))
+                                    .or((member.is_none()).then_some(layer_name));
+                                if let Some(target_node) = target_node {
+                                    let candidate = target(other_path, target_node);
+                                    if !found.contains(&candidate) {
+                                        found.push(candidate);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -666,6 +746,25 @@ fn named_children(node: Node) -> Vec<Node> {
     node.named_children(&mut node.walk()).collect()
 }
 
+fn type_path_name(path: Node) -> Option<Node> {
+    let segment = named_children(path).into_iter().filter(|child| child.kind() == "type_segment").last()?;
+    named_children(segment).into_iter().find(|child| is_name(*child))
+}
+
+fn nominal_type_name(node: Node) -> Option<Node> {
+    if node.kind() == "type_path" {
+        return type_path_name(node);
+    }
+    named_children(node).into_iter().find_map(nominal_type_name)
+}
+
+fn implementation_member<'a>(document: &'a Document, item: Node<'a>, wanted: &str) -> Option<Node<'a>> {
+    named_children(item).into_iter()
+        .filter(|member| matches!(member.kind(), "fn_item" | "const_item"))
+        .filter_map(|member| declaration_names(member).last().copied())
+        .find(|name| strip_raw(document.text_of(*name)) == wanted)
+}
+
 /// A bare declaration path has one name field per segment, interleaved with dots.
 fn declaration_names(item: Node) -> Vec<Node> {
     item.children_by_field_name("name", &mut item.walk())
@@ -674,7 +773,7 @@ fn declaration_names(item: Node) -> Vec<Node> {
 }
 
 const DECLARATIONS: &[&str] = &[
-    "fn_item", "struct_item", "enum_item", "variant", "const_item", "service_item",
+    "fn_item", "struct_item", "enum_item", "trait_item", "variant", "const_item", "service_item",
     "layer_item", "field", "parameter", "closure_parameter", "loop_state", "block_params",
     "let_member",
 ];
@@ -917,7 +1016,7 @@ fn describe<'a>(document: &'a Document, name: Node<'a>, declarations: &[Declarat
     let text = |n: Node| one_line(document.text_of(n));
     let code = match item.kind() {
         "fn_item" => format!("{};", signature(document, item)),
-        "struct_item" | "enum_item" | "service_item" => document.text_of(item).trim().to_string(),
+        "struct_item" | "enum_item" | "trait_item" | "service_item" => document.text_of(item).trim().to_string(),
         "variant" => {
             let owner = item.parent()?.child_by_field_name("name")?;
             format!("enum {} {{ {} }}", one_line(document.text_of(owner)), text(item))
@@ -1112,10 +1211,12 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     }
                 }
             }
-            "enum_item" | "service_item" => {
+            "enum_item" | "service_item" | "trait_item" => {
                 let type_name = segments.last().cloned().unwrap_or_default();
                 let (kind, member_kind) = if item.kind() == "enum_item" {
                     (Kind::Enum, Kind::EnumMember)
+                } else if item.kind() == "trait_item" {
+                    (Kind::Trait, Kind::Method)
                 } else {
                     (Kind::Service, Kind::Method)
                 };
@@ -1128,12 +1229,13 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     value_type: None,
                     target: target(path, last),
                 });
-                for member in named_children(item).into_iter().filter(|member| matches!(member.kind(), "variant" | "fn_item")) {
+                for member in named_children(item).into_iter().filter(|member| matches!(member.kind(), "variant" | "fn_item" | "const_item")) {
                     if let Some(member_name) = member.child_by_field_name("name") {
+                        let kind = if member.kind() == "const_item" { Kind::Constant } else { member_kind };
                         out.push(Declaration {
                             owner: Some(type_name.clone()),
                             name: strip_raw(document.text_of(member_name)).to_string(),
-                            kind: member_kind,
+                            kind,
                             detail: (member.kind() == "fn_item").then(|| signature(document, member)),
                             namespace: namespace.clone(),
                             value_type: member.child_by_field_name("return").map(|t| document.text_of(t).to_string()),
@@ -1192,6 +1294,20 @@ mod tests {
                 format!("{}:{}:{}", t.path.display(), line + 1, &doc.text[t.start..t.end])
             })
             .collect()
+    }
+
+    fn implementations(files: &[(&str, &str)], marked_path: &str) -> Vec<String> {
+        let (w, offset) = marked(files, marked_path);
+        let mut found: Vec<String> = w.implementations(Path::new(marked_path), offset)
+            .into_iter()
+            .map(|t| {
+                let doc = w.document(&t.path).unwrap();
+                let (line, _) = doc.position(t.start);
+                format!("{}:{}:{}", t.path.display(), line + 1, &doc.text[t.start..t.end])
+            })
+            .collect();
+        found.sort();
+        found
     }
 
     #[test]
@@ -1445,6 +1561,38 @@ mod tests {
     fn type_definition_ignores_primitives_and_unknown_types() {
         let main = "fn f(count: u64, missing: Missing) { count| }\n";
         assert!(type_definitions(&[("main.blood", main)], "main.blood").is_empty());
+    }
+
+    #[test]
+    fn navigates_from_traits_to_impl_types_and_members() {
+        let api = "trait Sho|w { fn show(value: Self) -> str; }\nstruct User {}\nstruct Group {}\n";
+        let implementations_file = "impl Show for User { fn show(value: User) -> str { \"user\" } }\nimpl Show for Group { fn show(value: Group) -> str { \"group\" } }\n";
+        assert_eq!(
+            implementations(&[("api.blood", api), ("impls.blood", implementations_file)], "api.blood"),
+            ["impls.blood:1:User", "impls.blood:2:Group"]
+        );
+
+        let api = "trait Show { fn sh|ow(value: Self) -> str; }\nstruct User {}\nstruct Group {}\n";
+        assert_eq!(
+            implementations(&[("api.blood", api), ("impls.blood", implementations_file)], "api.blood"),
+            ["impls.blood:1:show", "impls.blood:2:show"]
+        );
+    }
+
+    #[test]
+    fn navigates_from_services_to_layers_and_operations() {
+        let api = "service Clo|ck { fn now() -> u64; }\n";
+        let layers = "layer SystemClock: Clock { fn now() -> u64 { 1u64 } }\nlayer TestClock: Clock { fn now() -> u64 { 2u64 } }\n";
+        assert_eq!(
+            implementations(&[("api.blood", api), ("layers.blood", layers)], "api.blood"),
+            ["layers.blood:1:SystemClock", "layers.blood:2:TestClock"]
+        );
+
+        let operation = "service Clock { fn no|w() -> u64; }\n";
+        assert_eq!(
+            implementations(&[("api.blood", operation), ("layers.blood", layers)], "api.blood"),
+            ["layers.blood:1:now", "layers.blood:2:now"]
+        );
     }
 
     #[test]

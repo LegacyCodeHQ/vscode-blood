@@ -5,6 +5,8 @@ code completion, and cross-file navigation in VS Code.
 
 - Jump to a definition or a value's type definition, find references, and
   inspect signatures and docs on hover.
+- Find trait implementations and the layers that implement services and their
+  operations.
 - Complete names and members of types defined in your workspace with the
   standalone language server.
 - See inferred workspace types beside unannotated local bindings.

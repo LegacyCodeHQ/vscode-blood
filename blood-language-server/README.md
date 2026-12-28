@@ -20,6 +20,9 @@ It indexes every `.blood` file in the workspace and supports:
   workspace struct literal or a call with a known return type.
 - Signature help: show a workspace function or method's parameters and select
   the active argument while writing a call.
+- Go to implementations: find the concrete types implementing a trait, the
+  corresponding trait member bodies, and the layers implementing a service or
+  operation.
 - Find references: every use of a name that resolves to the same declaration,
   across the workspace for top-level names and within scope for locals.
 - Rename Symbol: preview edits to uniquely resolved locals, parameters, and
@@ -35,7 +38,8 @@ It indexes every `.blood` file in the workspace and supports:
   when the compiler has no result. Set `BLOOD_COMPILER` to use a specific Blood
   executable, or set it to an empty string to disable the integration.
 - Completion of names: locals in scope, then every top-level function, type,
-  constant, service and layer in the workspace, with signatures and types.
+  trait, constant, service and layer in the workspace, with signatures and
+  types.
 - Completion after a `.`: the fields and methods of a local's declared type,
   following fields through chains such as `vm.heap.`; an enum's variants; a
   service's operations; and a namespace's declarations. Library types such as
