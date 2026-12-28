@@ -233,6 +233,13 @@ mod tests {
     }
 
     #[test]
+    fn colors_the_final_segment_of_a_dotted_function_name() {
+        let tokens = decoded("fn Point.map<T>(p: Point, f: T) -> T { f }\n");
+        assert_eq!(kind_of(&tokens, "Point"), "type");
+        assert_eq!(kind_of(&tokens, "map"), "function");
+    }
+
+    #[test]
     fn tokens_count_utf16_columns_and_do_not_cross_lines() {
         // `é` is one UTF-16 unit but two bytes; the triple-quoted string spans three lines.
         let tokens = decoded("fn f() {\n    let s = \"é\" ; let t = \"\"\"\nab\n\"\"\"\n}\n");
