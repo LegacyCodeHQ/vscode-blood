@@ -22,3 +22,7 @@ impl Describe for Config {
 fn make_config() -> Config {
     Config { value: answer() }
 }
+
+fn wrap_config(value: i32) -> Config {
+    Config { value }
+}

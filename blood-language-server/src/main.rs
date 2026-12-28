@@ -449,17 +449,17 @@ fn rename(workspace: &Workspace, params: RenameParams, versioned: bool, compiler
     let rename = workspace.rename(&path, offset, &params.new_name)?;
     if rename.requires_compiler {
         let executable = compiler_executable.ok_or("This symbol kind requires the Blood compiler to validate the rename.")?;
-        validate_rename(workspace, &path, &rename.targets, &params.new_name, executable)?;
+        validate_rename(workspace, &path, &rename.edits, executable)?;
     }
-    let mut by_file: HashMap<PathBuf, Vec<analysis::Target>> = HashMap::new();
-    for target in rename.targets {
-        by_file.entry(target.path.clone()).or_default().push(target);
+    let mut by_file: HashMap<PathBuf, Vec<analysis::RenameEdit>> = HashMap::new();
+    for edit in rename.edits {
+        by_file.entry(edit.target.path.clone()).or_default().push(edit);
     }
 
     let mut edit = WorkspaceEdit::default();
     let mut changes = HashMap::new();
     let mut versioned_changes = Vec::new();
-    for (destination, targets) in by_file {
+    for (destination, planned) in by_file {
         let document = workspace.document(&destination).ok_or("An affected file was closed.")?;
         if !workspace.can_edit_from(&path, &destination) {
             return Err("Rename would edit a file outside this workspace folder.");
@@ -467,10 +467,10 @@ fn rename(workspace: &Workspace, params: RenameParams, versioned: bool, compiler
         if document.version.is_none() && std::fs::read_to_string(destination).ok().as_ref() != Some(&document.text) {
             return Err("An affected file changed on disk. Open it and retry the rename.");
         }
-        let uri = uri_of(&targets[0].path).ok_or("An affected file has no file URI.")?;
-        let edits: Vec<_> = targets.iter().map(|target| {
-            let range = location(workspace, target).expect("verified rename location").range;
-            TextEdit::new(range, params.new_name.clone())
+        let uri = uri_of(&planned[0].target.path).ok_or("An affected file has no file URI.")?;
+        let edits: Vec<_> = planned.iter().map(|edit| {
+            let range = location(workspace, &edit.target).expect("verified rename location").range;
+            TextEdit::new(range, edit.replacement.clone())
         }).collect();
         if versioned {
             versioned_changes.push(TextDocumentEdit {
@@ -502,8 +502,7 @@ impl Drop for ValidationDirectory {
 fn validate_rename(
     workspace: &Workspace,
     from: &std::path::Path,
-    edits: &[analysis::Target],
-    replacement: &str,
+    edits: &[analysis::RenameEdit],
     executable: &OsStr,
 ) -> Result<(), &'static str> {
     let root = workspace.validation_root(from).ok_or("Compiler validation requires a workspace folder.")?;
@@ -511,7 +510,7 @@ fn validate_rename(
     let temporary = std::env::temp_dir().join(format!("blood-language-server-rename-{}-{id}", std::process::id()));
     fs::create_dir(&temporary).map_err(|_| "Could not create a temporary workspace for rename validation.")?;
     let temporary = ValidationDirectory(temporary);
-    for (path, text) in workspace.documents_with_edits(edits, replacement) {
+    for (path, text) in workspace.documents_with_edits(edits) {
         let relative = path.strip_prefix(root).map_err(|_| "Rename would validate a file outside this workspace folder.")?;
         let destination = temporary.0.join(relative);
         if let Some(parent) = destination.parent() {
@@ -712,10 +711,10 @@ mod tests {
         let mut permissions = fs::metadata(&validator).unwrap().permissions();
         permissions.set_mode(0o700);
         fs::set_permissions(&validator, permissions).unwrap();
-        assert!(validate_rename(&workspace, &main, &rename.targets, "Settings", validator.as_os_str()).is_ok());
+        assert!(validate_rename(&workspace, &main, &rename.edits, validator.as_os_str()).is_ok());
 
         fs::write(&validator, "#!/bin/sh\nexit 1\n").unwrap();
-        assert!(validate_rename(&workspace, &main, &rename.targets, "Settings", validator.as_os_str()).is_err());
+        assert!(validate_rename(&workspace, &main, &rename.edits, validator.as_os_str()).is_err());
     }
 
     /// Drives the server in memory: initialize, open two files, ask for a definition, shut down.

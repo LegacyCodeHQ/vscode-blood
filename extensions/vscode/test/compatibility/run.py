@@ -94,6 +94,12 @@ def has_result(method, result):
     return bool(result)
 
 
+def rename_texts(result):
+    if changes := result.get("changes"):
+        return [edit["newText"] for edits in changes.values() for edit in edits]
+    return [edit["newText"] for change in result.get("documentChanges", []) for edit in change["edits"]]
+
+
 def probe_server(command, project, environment, standalone):
     with subprocess.Popen(
         command, cwd=project, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -122,7 +128,7 @@ def probe_server(command, project, environment, standalone):
             signature = position(source, "answer()", len("answer("))
             inferred = position(source, "config.value", 2)
             trait = position(answer_source, "Describe", 2)
-            rename = position(answer_source, "Config", 2)
+            rename = position(answer_source, "value: i32", 2)
             end = {"line": len(source.splitlines()), "character": 0}
             probes = {
                 "textDocument/definition": {"textDocument": {"uri": main_uri}, "position": call},
@@ -142,7 +148,7 @@ def probe_server(command, project, environment, standalone):
                 "textDocument/implementation": {"textDocument": {"uri": answer_uri}, "position": trait},
                 "textDocument/prepareRename": {"textDocument": {"uri": answer_uri}, "position": rename},
                 "textDocument/rename": {"textDocument": {"uri": answer_uri}, "position": rename,
-                    "newName": "Settings"},
+                    "newName": "amount"},
             }
             support = {}
             for method, capability in EDITING_METHODS.items():
@@ -156,6 +162,8 @@ def probe_server(command, project, environment, standalone):
                 result = reply["result"]
                 if standalone and (not advertised or not has_result(method, result)):
                     raise AssertionError(f"{method}: expected an advertised capability and results")
+                if standalone and method == "textDocument/rename" and "amount: value" not in rename_texts(result):
+                    raise AssertionError("field rename did not expand the shorthand initializer")
                 support[method] = "Supported" if advertised else "Responds without advertising"
             server.request("shutdown")
             server.send("exit")

@@ -26,9 +26,11 @@ It indexes every `.blood` file in the workspace and supports:
 - Find references: every use of a name that resolves to the same declaration,
   across the workspace for top-level names and within scope for locals.
 - Rename Symbol: preview edits to uniquely resolved locals, parameters,
-  functions, types, enum variants, constants, traits, services, layers, and
-  trait or service operations. Expanded workspace renames are staged in a
-  temporary copy and must pass `blood check` before an edit is returned.
+  functions, types, struct fields, enum variants, constants, traits, services,
+  layers, and trait or service operations. Field-aware edits expand shorthand
+  such as `Pair { value }` when the field or captured local changes. Expanded
+  workspace renames are staged in a temporary copy and must pass `blood check`
+  before an edit is returned.
 - Document highlight: the uses of the name under the cursor in the current
   file, with its declaration marked as a write.
 - Document and workspace symbols: browse declarations in the current file or

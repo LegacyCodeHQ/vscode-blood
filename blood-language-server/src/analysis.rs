@@ -107,10 +107,17 @@ pub struct CallSignature {
     pub active_parameter: u32,
 }
 
-/// A verified set of rename locations and whether the expanded symbol kind must also pass a
-/// whole-workspace Blood compiler check before the edit is offered.
+/// One syntax-aware replacement in a rename operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameEdit {
+    pub target: Target,
+    pub replacement: String,
+}
+
+/// A verified edit plan and whether it must also pass a whole-workspace Blood compiler check
+/// before the edit is offered.
 pub struct RenameResult {
-    pub targets: Vec<Target>,
+    pub edits: Vec<RenameEdit>,
     pub requires_compiler: bool,
 }
 
@@ -398,6 +405,7 @@ impl Workspace {
             "struct_item" | "enum_item" | "trait_item" | "service_item" | "layer_item" | "variant" => {
                 Some((RenameStyle::Upper, true, false))
             }
+            "field" => Some((RenameStyle::Lower, true, false)),
             "const_item" if owner.parent().is_some_and(|item| item.kind() == "source_file") => {
                 Some((RenameStyle::Any, true, false))
             }
@@ -452,7 +460,7 @@ impl Workspace {
         }
         let selected_document = self.document(path).expect("indexed selection");
         if selected_document.text[selection.start..selection.end] == *new_name {
-            return Ok(RenameResult { targets: vec![], requires_compiler: false });
+            return Ok(RenameResult { edits: vec![], requires_compiler: false });
         }
 
         for document in self.documents.values() {
@@ -490,9 +498,18 @@ impl Workspace {
                 }
                 continue;
             }
+            let resolved_here = self.resolve(&declarations, &edit.path, document, node);
+            let shorthand = node.parent().is_some_and(|parent| {
+                parent.kind() == "field_initializer" && parent.child_by_field_name("value").is_none()
+            });
+            let unsafe_role = node.parent().is_some_and(|parent| {
+                matches!(parent.kind(), "argument" | "type_segment")
+                    || parent.kind() == "field_initializer" && !shorthand
+            });
+            let verified_shorthand = shorthand && resolved_here.len() <= 2 && resolved_here.contains(&declaration);
             if document.tree.root_node().has_error() || node.kind() != "identifier"
-                || !requires_compiler && node.parent().is_some_and(|p| matches!(p.kind(), "field_initializer" | "argument" | "type_segment"))
-                || self.resolve(&declarations, &edit.path, document, node) != [declaration.clone()]
+                || !requires_compiler && unsafe_role
+                || resolved_here != [declaration.clone()] && !verified_shorthand
             {
                 return Err("An affected use is ambiguous or needs a manual edit.");
             }
@@ -508,20 +525,40 @@ impl Workspace {
                 }
             }
         }
-        Ok(RenameResult { targets: affected, requires_compiler })
+        let field = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Field);
+        let edits: Vec<RenameEdit> = affected.into_iter().map(|edit| {
+            let document = self.document(&edit.path).expect("indexed rename location");
+            let node = name_at(document, edit.start).expect("verified rename location");
+            let shorthand = node.parent().is_some_and(|parent| {
+                parent.kind() == "field_initializer" && parent.child_by_field_name("value").is_none()
+            });
+            let replacement = if shorthand {
+                let old_name = strip_raw(document.text_of(node));
+                if field.is_some() {
+                    format!("{new_name}: {old_name}")
+                } else {
+                    format!("{old_name}: {new_name}")
+                }
+            } else {
+                new_name.to_string()
+            };
+            RenameEdit { target: edit, replacement }
+        }).collect();
+        let requires_compiler = requires_compiler || edits.iter().any(|edit| edit.replacement != new_name);
+        Ok(RenameResult { edits, requires_compiler })
     }
 
     pub fn validation_root(&self, path: &Path) -> Option<&Path> {
         self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count()).map(PathBuf::as_path)
     }
 
-    pub fn documents_with_edits(&self, edits: &[Target], replacement: &str) -> Vec<(PathBuf, String)> {
+    pub fn documents_with_edits(&self, edits: &[RenameEdit]) -> Vec<(PathBuf, String)> {
         self.documents.iter().map(|(path, document)| {
             let mut text = document.text.clone();
-            let mut ranges: Vec<_> = edits.iter().filter(|edit| edit.path == *path).map(|edit| edit.start..edit.end).collect();
-            ranges.sort_by_key(|range| std::cmp::Reverse(range.start));
-            for range in ranges {
-                text.replace_range(range, replacement);
+            let mut replacements: Vec<_> = edits.iter().filter(|edit| edit.target.path == *path).collect();
+            replacements.sort_by_key(|edit| std::cmp::Reverse(edit.target.start));
+            for edit in replacements {
+                text.replace_range(edit.target.start..edit.target.end, &edit.replacement);
             }
             (path.clone(), text)
         }).collect()
@@ -722,6 +759,17 @@ impl Workspace {
         if is_declaration_name(document, node) {
             return vec![target(path, node)];
         }
+        let fields = initializer_fields(document, node, declarations);
+        if !fields.is_empty() {
+            if node.parent().is_some_and(|initializer| initializer.child_by_field_name("value").is_none())
+                && let Some(local) = find_local(document, node, name)
+            {
+                let mut resolved = vec![target(path, local)];
+                resolved.extend(fields);
+                return resolved;
+            }
+            return fields;
+        }
         if is_value_name(node) {
             if let Some(local) = find_local(document, node, name) {
                 return vec![target(path, local)];
@@ -879,6 +927,31 @@ fn is_value_name(node: Node) -> bool {
         "type_segment" | "attribute" | "argument" | "field" | "implicit_variant" => false,
         _ => true,
     }
+}
+
+/// The field declaration named by a struct initializer label. A shorthand initializer has two
+/// meanings at once: its label resolves here, while its value resolves to a local binding.
+fn initializer_fields(document: &Document, node: Node, declarations: &[Declaration]) -> Vec<Target> {
+    let Some(initializer) = node.parent().filter(|parent| parent.kind() == "field_initializer") else {
+        return vec![];
+    };
+    if initializer.child_by_field_name("name") != Some(node) {
+        return vec![];
+    }
+    let Some(construct) = initializer.parent().filter(|parent| parent.kind() == "construct_expr") else {
+        return vec![];
+    };
+    let Some(head) = construct.named_child(0) else { return vec![] };
+    let names = dotted_names(head).or_else(|| head.child_by_field_name("value").and_then(dotted_names));
+    let Some(owner) = names.and_then(|names| names.last().copied()) else { return vec![] };
+    let owner = strip_raw(document.text_of(owner));
+    let field = strip_raw(document.text_of(node));
+    declarations.iter()
+        .filter(|declaration| declaration.kind == Kind::Field
+            && declaration.owner.as_deref() == Some(owner)
+            && declaration.name == field)
+        .map(|declaration| declaration.target.clone())
+        .collect()
 }
 
 /// The names in a path or member chain, in source order. A call breaks the chain.
@@ -1398,18 +1471,33 @@ mod tests {
         let path = Path::new("main.blood");
         let rename = workspace.rename(path, offset, "result").unwrap();
         assert!(!rename.requires_compiler);
-        assert_eq!(rename.targets.len(), 2);
-        assert!(rename.targets.iter().any(|edit| edit.path == Path::new("api.blood")));
+        assert_eq!(rename.edits.len(), 2);
+        assert!(rename.edits.iter().any(|edit| edit.target.path == Path::new("api.blood")));
         assert!(workspace.rename(path, offset, "x").is_ok());
         assert!(workspace.rename(path, offset, "f").is_err());
         assert!(workspace.rename(path, offset, "if").is_err());
     }
 
     #[test]
-    fn rename_local_refuses_to_change_a_shorthand_field() {
+    fn renames_a_local_captured_by_a_shorthand_field() {
         let (workspace, offset) = marked(&[("main.blood",
             "struct Pair { value: u64 }\nfn f(val|ue: u64) -> Pair { Pair { value } }\n")], "main.blood");
-        assert!(workspace.rename(Path::new("main.blood"), offset, "amount").is_err());
+        let rename = workspace.rename(Path::new("main.blood"), offset, "amount").unwrap();
+        assert!(rename.requires_compiler);
+        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        assert_eq!(renamed,
+            "struct Pair { value: u64 }\nfn f(amount: u64) -> Pair { Pair { value: amount } }\n");
+    }
+
+    #[test]
+    fn renames_a_field_used_by_a_shorthand_initializer() {
+        let (workspace, offset) = marked(&[("main.blood",
+            "struct Pair { val|ue: u64 }\nfn f(value: u64) -> Pair {\n    let pair = Pair { value }\n    Pair { value: pair.value }\n}\n")], "main.blood");
+        let rename = workspace.rename(Path::new("main.blood"), offset, "amount").unwrap();
+        assert!(rename.requires_compiler);
+        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        assert_eq!(renamed,
+            "struct Pair { amount: u64 }\nfn f(value: u64) -> Pair {\n    let pair = Pair { amount: value }\n    Pair { amount: pair.amount }\n}\n");
     }
 
     #[test]
@@ -1421,8 +1509,9 @@ mod tests {
         let (workspace, offset) = marked(&type_files, "model.blood");
         let rename = workspace.rename(Path::new("model.blood"), offset, "Settings").unwrap();
         assert!(rename.requires_compiler);
-        assert_eq!(rename.targets.len(), 4);
-        assert!(!rename.targets.iter().any(|target| {
+        assert_eq!(rename.edits.len(), 4);
+        assert!(!rename.edits.iter().any(|edit| {
+            let target = &edit.target;
             workspace.document(&target.path).is_some_and(|document| &document.text[target.start..target.end] == "Show")
         }));
         assert!(workspace.rename(Path::new("model.blood"), offset, "settings").is_err());
@@ -1434,8 +1523,9 @@ mod tests {
         let (workspace, offset) = marked(&service_files, "api.blood");
         let rename = workspace.rename(Path::new("api.blood"), offset, "read_time").unwrap();
         assert!(rename.requires_compiler);
-        assert_eq!(rename.targets.len(), 3);
-        assert!(rename.targets.iter().any(|target| {
+        assert_eq!(rename.edits.len(), 3);
+        assert!(rename.edits.iter().any(|edit| {
+            let target = &edit.target;
             workspace.document(&target.path).is_some_and(|document| &document.text[target.start..target.end] == "now")
                 && target.path == Path::new("layer.blood")
         }));
