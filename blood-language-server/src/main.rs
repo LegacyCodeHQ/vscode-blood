@@ -15,14 +15,14 @@ use std::str::FromStr;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, GotoTypeDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
     SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, DocumentHighlight, Documentation,
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     ParameterInformation, ParameterLabel, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
-    SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TypeDefinitionProviderCapability, Uri,
     DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
     DocumentChanges, OptionalVersionedTextDocumentIdentifier, RenameOptions, RenameParams, SaveOptions,
     TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncOptions, TextEdit, WorkspaceEdit,
@@ -74,6 +74,7 @@ pub fn capabilities() -> ServerCapabilities {
             ..TextDocumentSyncOptions::default()
         })),
         definition_provider: Some(OneOf::Left(true)),
+        type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
         references_provider: Some(OneOf::Left(true)),
         rename_provider: Some(OneOf::Right(RenameOptions { prepare_provider: Some(true), work_done_progress_options: Default::default() })),
         document_highlight_provider: Some(OneOf::Left(true)),
@@ -243,6 +244,12 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
                 .and_then(|params| definition(workspace, params));
             Response::new_ok(request.id, result)
         }
+        GotoTypeDefinition::METHOD => {
+            let result = serde_json::from_value::<GotoDefinitionParams>(request.params)
+                .ok()
+                .and_then(|params| type_definition(workspace, params));
+            Response::new_ok(request.id, result)
+        }
         HoverRequest::METHOD => {
             let result = serde_json::from_value::<HoverParams>(request.params).ok().and_then(|params| hover(workspace, params));
             Response::new_ok(request.id, result)
@@ -388,6 +395,18 @@ fn definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<Got
         position.position.character + 1,
         locations.len()
     );
+    (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
+}
+
+fn type_definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
+    let position = params.text_document_position_params;
+    let path = path_of(&position.text_document.uri)?;
+    let document = workspace.document(&path)?;
+    let offset = document.offset(position.position.line, position.position.character);
+    let locations: Vec<Location> = workspace.type_definition(&path, offset)
+        .into_iter()
+        .filter_map(|target| location(workspace, &target))
+        .collect();
     (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
 }
 
@@ -605,6 +624,7 @@ mod tests {
         let Message::Response(init) = client.receiver.recv().unwrap() else { panic!("expected a response") };
         let init = init.response_result.unwrap();
         assert_eq!(init["capabilities"]["definitionProvider"], json!(true));
+        assert_eq!(init["capabilities"]["typeDefinitionProvider"], json!(true));
         assert_eq!(init["capabilities"]["documentSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["workspaceSymbolProvider"], json!(true));
         assert_eq!(init["capabilities"]["foldingRangeProvider"], json!(true));
@@ -635,6 +655,13 @@ mod tests {
         assert_eq!(hints.response_result.unwrap(), json!([{
             "position": { "line": 2, "character": 19 }, "label": ": Config", "kind": 1
         }]));
+
+        client.sender.send(request(15, "textDocument/typeDefinition", json!({
+            "textDocument": { "uri": hinted }, "position": { "line": 2, "character": 15 }
+        }))).unwrap();
+        let Message::Response(type_found) = client.receiver.recv().unwrap() else { panic!("expected a response") };
+        assert_eq!(type_found.response_result.unwrap(), json!([{ "uri": hinted,
+            "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 13 } } }]));
 
         client.sender.send(request(2, "textDocument/definition", json!({
             "textDocument": { "uri": main }, "position": { "line": 2, "character": 5 } }))).unwrap();

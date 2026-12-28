@@ -195,6 +195,42 @@ impl Workspace {
         self.resolve(&self.declarations(), path, document, node)
     }
 
+    /// Where the effective type of the name at `offset` is declared.
+    pub fn type_definition(&self, path: &Path, offset: usize) -> Vec<Target> {
+        let Some(document) = self.documents.get(path) else { return vec![] };
+        let Some(node) = name_at(document, offset) else { return vec![] };
+        let declarations = self.declarations();
+        let resolved = self.resolve(&declarations, path, document, node);
+        let mut found = Vec::new();
+        for target in resolved {
+            let declaration = declarations.iter().find(|declaration| declaration.target == target);
+            if let Some(declaration) = declaration
+                && matches!(declaration.kind, Kind::Struct | Kind::Enum | Kind::Service | Kind::Layer)
+            {
+                if !found.contains(&declaration.target) {
+                    found.push(declaration.target.clone());
+                }
+                continue;
+            }
+
+            let type_text = declaration.and_then(|declaration| declaration.value_type.clone()).or_else(|| {
+                let home = self.documents.get(&target.path)?;
+                let binding = name_at(home, target.start)?;
+                binding_type(home, binding).or_else(|| value_type(home, binding, &declarations))
+            });
+            let Some(type_name) = type_text.as_deref().and_then(type_head_name) else { continue };
+            for type_declaration in declarations.iter().filter(|declaration| {
+                declaration.name == type_name
+                    && matches!(declaration.kind, Kind::Struct | Kind::Enum | Kind::Service | Kind::Layer)
+            }) {
+                if !found.contains(&type_declaration.target) {
+                    found.push(type_declaration.target.clone());
+                }
+            }
+        }
+        found
+    }
+
     /// Every use of the name at `offset` in `path`: each name in the workspace that resolves to
     /// the same declaration, and the declaration itself when `include_declaration` is set.
     pub fn references(&self, path: &Path, offset: usize, include_declaration: bool) -> Vec<Target> {
@@ -980,6 +1016,17 @@ fn base_type_name(text: &str) -> Option<String> {
     text.rsplit('.').next().map(str::to_string)
 }
 
+/// The declared type at the head of a type expression. Unlike `base_type_name`, this accepts
+/// generic workspace types because navigation can still find their declarations.
+fn type_head_name(text: &str) -> Option<String> {
+    let text = text.trim().trim_start_matches("view ").trim();
+    if text.starts_with(['[', '(']) {
+        return None;
+    }
+    let head = text.split('<').next()?.trim();
+    head.rsplit('.').next().filter(|name| !name.is_empty()).map(str::to_string)
+}
+
 /// A function's header without its body: `fn ok(rc: i32) needs { Sys } fails { Problem }`.
 fn signature(document: &Document, item: Node) -> String {
     let end = item.child_by_field_name("body").map_or(item.end_byte(), |b| b.start_byte());
@@ -1126,6 +1173,18 @@ mod tests {
     fn definitions(files: &[(&str, &str)], marked_path: &str) -> Vec<String> {
         let (w, offset) = marked(files, marked_path);
         w.definition(Path::new(marked_path), offset)
+            .into_iter()
+            .map(|t| {
+                let doc = w.document(&t.path).unwrap();
+                let (line, _) = doc.position(t.start);
+                format!("{}:{}:{}", t.path.display(), line + 1, &doc.text[t.start..t.end])
+            })
+            .collect()
+    }
+
+    fn type_definitions(files: &[(&str, &str)], marked_path: &str) -> Vec<String> {
+        let (w, offset) = marked(files, marked_path);
+        w.type_definition(Path::new(marked_path), offset)
             .into_iter()
             .map(|t| {
                 let doc = w.document(&t.path).unwrap();
@@ -1359,6 +1418,33 @@ mod tests {
         );
         let loaded = main.find("loaded").unwrap();
         assert_eq!(w.type_hints(Path::new("main.blood"), loaded, loaded + 6), [hints[1].clone()]);
+    }
+
+    #[test]
+    fn navigates_to_written_and_inferred_type_definitions() {
+        let parameter = "fn use_config(config: Config) { config|.root }\n";
+        assert_eq!(
+            type_definitions(&[("model.blood", MODEL), ("main.blood", parameter)], "main.blood"),
+            ["model.blood:1:Config"]
+        );
+
+        let inferred = "fn f() {\n    let config = Config.load(\"x\")\n    config|.root\n}\n";
+        assert_eq!(
+            type_definitions(&[("model.blood", MODEL), ("main.blood", inferred)], "main.blood"),
+            ["model.blood:1:Config"]
+        );
+
+        let returned = "fn f() { Config.lo|ad(\"x\") }\n";
+        assert_eq!(
+            type_definitions(&[("model.blood", MODEL), ("main.blood", returned)], "main.blood"),
+            ["model.blood:1:Config"]
+        );
+    }
+
+    #[test]
+    fn type_definition_ignores_primitives_and_unknown_types() {
+        let main = "fn f(count: u64, missing: Missing) { count| }\n";
+        assert!(type_definitions(&[("main.blood", main)], "main.blood").is_empty());
     }
 
     #[test]

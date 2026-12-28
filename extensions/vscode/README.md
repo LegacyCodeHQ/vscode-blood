@@ -3,8 +3,8 @@
 Write [Blood](https://blood-lang.org/) with compiler diagnostics as you type,
 code completion, and cross-file navigation in VS Code.
 
-- Jump to a definition, find references, and inspect signatures and docs on
-  hover.
+- Jump to a definition or a value's type definition, find references, and
+  inspect signatures and docs on hover.
 - Complete names and members of types defined in your workspace with the
   standalone language server.
 - See inferred workspace types beside unannotated local bindings.
