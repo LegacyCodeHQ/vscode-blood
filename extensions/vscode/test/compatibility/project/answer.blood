@@ -4,3 +4,21 @@ namespace compat
 fn answer() -> i32 {
     42
 }
+
+struct Config {
+    value: i32,
+}
+
+trait Describe {
+    fn describe(value: Self) -> str;
+}
+
+impl Describe for Config {
+    fn describe(value: Config) -> str {
+        "config"
+    }
+}
+
+fn make_config() -> Config {
+    Config { value: answer() }
+}

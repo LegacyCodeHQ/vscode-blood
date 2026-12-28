@@ -12,10 +12,21 @@ from threading import Thread
 
 HERE = Path(__file__).resolve().parent
 EDITING_METHODS = {
-    "completion": "completionProvider",
-    "references": "referencesProvider",
-    "documentHighlight": "documentHighlightProvider",
-    "semanticTokens/full": "semanticTokensProvider",
+    "textDocument/definition": "definitionProvider",
+    "textDocument/hover": "hoverProvider",
+    "textDocument/completion": "completionProvider",
+    "textDocument/references": "referencesProvider",
+    "textDocument/documentHighlight": "documentHighlightProvider",
+    "textDocument/semanticTokens/full": "semanticTokensProvider",
+    "textDocument/documentSymbol": "documentSymbolProvider",
+    "workspace/symbol": "workspaceSymbolProvider",
+    "textDocument/foldingRange": "foldingRangeProvider",
+    "textDocument/inlayHint": "inlayHintProvider",
+    "textDocument/signatureHelp": "signatureHelpProvider",
+    "textDocument/typeDefinition": "typeDefinitionProvider",
+    "textDocument/implementation": "implementationProvider",
+    "textDocument/prepareRename": "renameProvider",
+    "textDocument/rename": "renameProvider",
 }
 
 
@@ -67,6 +78,22 @@ def copy_project(root, label):
     return shutil.copytree(HERE / "project", root / label)
 
 
+def position(source, needle, inside=0):
+    offset = source.index(needle) + inside
+    before = source[:offset]
+    return {"line": before.count("\n"), "character": len(before.rsplit("\n", 1)[-1])}
+
+
+def has_result(method, result):
+    if method == "textDocument/completion" and isinstance(result, dict):
+        result = result.get("items")
+    if method == "textDocument/semanticTokens/full" and isinstance(result, dict):
+        result = result.get("data")
+    if method == "textDocument/rename" and isinstance(result, dict):
+        result = result.get("documentChanges") or result.get("changes")
+    return bool(result)
+
+
 def probe_server(command, project, environment, standalone):
     with subprocess.Popen(
         command, cwd=project, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -82,21 +109,44 @@ def probe_server(command, project, environment, standalone):
             capabilities = initialized["result"]["capabilities"]
             server.send("initialized", {})
             main = project / "main.blood"
-            uri = main.as_uri()
+            answer = project / "answer.blood"
+            main_uri = main.as_uri()
+            answer_uri = answer.as_uri()
             source = main.read_text()
-            server.send("textDocument/didOpen", {
-                "textDocument": {"uri": uri, "languageId": "blood", "version": 1, "text": source},
-            })
-            call_line = next(i for i, line in enumerate(source.splitlines()) if "answer()" in line)
-            call_column = source.splitlines()[call_line].index("answer()") + 2
+            answer_source = answer.read_text()
+            for uri, text in ((main_uri, source), (answer_uri, answer_source)):
+                server.send("textDocument/didOpen", {
+                    "textDocument": {"uri": uri, "languageId": "blood", "version": 1, "text": text},
+                })
+            call = position(source, "answer()", 2)
+            signature = position(source, "answer()", len("answer("))
+            inferred = position(source, "config.value", 2)
+            trait = position(answer_source, "Describe", 2)
+            rename = position(answer_source, "Config", 2)
+            end = {"line": len(source.splitlines()), "character": 0}
+            probes = {
+                "textDocument/definition": {"textDocument": {"uri": main_uri}, "position": call},
+                "textDocument/hover": {"textDocument": {"uri": main_uri}, "position": call},
+                "textDocument/completion": {"textDocument": {"uri": main_uri}, "position": call},
+                "textDocument/references": {"textDocument": {"uri": main_uri}, "position": call,
+                    "context": {"includeDeclaration": True}},
+                "textDocument/documentHighlight": {"textDocument": {"uri": main_uri}, "position": call},
+                "textDocument/semanticTokens/full": {"textDocument": {"uri": main_uri}},
+                "textDocument/documentSymbol": {"textDocument": {"uri": main_uri}},
+                "workspace/symbol": {"query": "Config"},
+                "textDocument/foldingRange": {"textDocument": {"uri": main_uri}},
+                "textDocument/inlayHint": {"textDocument": {"uri": main_uri},
+                    "range": {"start": {"line": 0, "character": 0}, "end": end}},
+                "textDocument/signatureHelp": {"textDocument": {"uri": main_uri}, "position": signature},
+                "textDocument/typeDefinition": {"textDocument": {"uri": main_uri}, "position": inferred},
+                "textDocument/implementation": {"textDocument": {"uri": answer_uri}, "position": trait},
+                "textDocument/prepareRename": {"textDocument": {"uri": answer_uri}, "position": rename},
+                "textDocument/rename": {"textDocument": {"uri": answer_uri}, "position": rename,
+                    "newName": "Settings"},
+            }
             support = {}
             for method, capability in EDITING_METHODS.items():
-                params = {"textDocument": {"uri": uri}}
-                if method != "semanticTokens/full":
-                    params["position"] = {"line": call_line, "character": call_column}
-                if method == "references":
-                    params["context"] = {"includeDeclaration": True}
-                reply = server.request(f"textDocument/{method}", params)
+                reply = server.request(method, probes[method])
                 advertised = bool(capabilities.get(capability))
                 if "error" in reply:
                     if standalone or advertised or reply["error"]["code"] != -32601:
@@ -104,9 +154,7 @@ def probe_server(command, project, environment, standalone):
                     support[method] = "Unavailable"
                     continue
                 result = reply["result"]
-                if isinstance(result, dict):
-                    result = result.get("items", result.get("data"))
-                if standalone and (not advertised or not result):
+                if standalone and (not advertised or not has_result(method, result)):
                     raise AssertionError(f"{method}: expected an advertised capability and results")
                 support[method] = "Supported" if advertised else "Responds without advertising"
             server.request("shutdown")
@@ -149,10 +197,17 @@ def test_editor(args, root, extension, mode, environment):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("blood", "server", "code", "vsix"):
+    for name in ("blood", "server"):
         parser.add_argument(f"--{name}", required=True, type=Path)
+    for name in ("code", "vsix"):
+        parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--protocol-only", action="store_true",
+                        help="run the compiler and LSP matrix without launching VS Code")
     args = parser.parse_args()
-    for name in ("blood", "server", "code", "vsix"):
+    if not args.protocol_only and (args.code is None or args.vsix is None):
+        parser.error("--code and --vsix are required unless --protocol-only is set")
+    paths = ("blood", "server") if args.protocol_only else ("blood", "server", "code", "vsix")
+    for name in paths:
         setattr(args, name, getattr(args, name).resolve(strict=True))
 
     with TemporaryDirectory(prefix="blood-compat-") as temp:
@@ -173,17 +228,18 @@ def main():
         table = [
             "| LSP request | Anomaly | Standalone |",
             "| --- | --- | --- |",
-            *(f"| {method} | {upstream[method]} | {standalone[method]} |" for method in EDITING_METHODS),
+            *(f"| `{method}` | {upstream[method]} | {standalone[method]} |" for method in EDITING_METHODS),
         ]
         print("\n".join(table), flush=True)
 
-        unpacked = root / "vsix"
-        shutil.unpack_archive(args.vsix, unpacked, format="zip")
         editor_results = []
-        for mode in ("compiler", "standalone"):
-            result = test_editor(args, root, unpacked / "extension", mode, environment)
-            print(result, flush=True)
-            editor_results.append(f"- {result}")
+        if not args.protocol_only:
+            unpacked = root / "vsix"
+            shutil.unpack_archive(args.vsix, unpacked, format="zip")
+            for mode in ("compiler", "standalone"):
+                result = test_editor(args, root, unpacked / "extension", mode, environment)
+                print(result, flush=True)
+                editor_results.append(f"- {result}")
         if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
             with Path(summary_path).open("a") as summary:
                 summary.write("\n".join([f"## {version}", "", *table, "", *editor_results, ""]))

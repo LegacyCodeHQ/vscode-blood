@@ -175,8 +175,9 @@ impl Workspace {
 
     /// Loads every `.blood` file under `root`, skipping hidden folders and build output.
     pub fn load_dir(&mut self, root: &Path) {
-        self.roots.extend(root.canonicalize().ok());
-        self.load(root, false);
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        self.roots.push(root.clone());
+        self.load(&root, false);
     }
 
     #[cfg(test)]
@@ -372,7 +373,7 @@ impl Workspace {
     }
 
     /// Returns the name at the cursor and its unique, supported declaration.
-    fn rename_symbol(&self, path: &Path, offset: usize) -> Option<(Target, Target, RenameStyle, bool)> {
+    fn rename_symbol(&self, path: &Path, offset: usize) -> Option<(Target, Target, RenameStyle, bool, bool)> {
         let document = self.document(path)?;
         let node = name_at(document, offset)?;
         if node.kind() != "identifier" || document.tree.root_node().has_error() {
@@ -386,31 +387,33 @@ impl Workspace {
         let owner = binding_owner(binding).or_else(|| binding.parent())?;
         let support = match owner.kind() {
             "fn_item" if owner.parent().is_some_and(|item| item.kind() == "source_file")
-                && declaration_names(owner).len() == 1 => Some((RenameStyle::Lower, false)),
+                && declaration_names(owner).len() == 1 => Some((RenameStyle::Lower, false, false)),
             "fn_item" if owner.parent().is_some_and(|item| matches!(item.kind(), "trait_item" | "service_item")) => {
-                Some((RenameStyle::Lower, true))
+                Some((RenameStyle::Lower, true, true))
             }
-            "parameter" | "closure_parameter" | "loop_state" => Some((RenameStyle::Lower, false)),
+            "parameter" | "closure_parameter" | "loop_state" => Some((RenameStyle::Lower, false, false)),
             "let_statement" => owner.child_by_field_name("pattern")
                 .and_then(dotted_names).is_some_and(|names| names == [binding])
-                .then_some((RenameStyle::Lower, false)),
+                .then_some((RenameStyle::Lower, false, false)),
             "struct_item" | "enum_item" | "trait_item" | "service_item" | "layer_item" | "variant" => {
-                Some((RenameStyle::Upper, true))
+                Some((RenameStyle::Upper, true, false))
             }
             "const_item" if owner.parent().is_some_and(|item| item.kind() == "source_file") => {
-                Some((RenameStyle::Any, true))
+                Some((RenameStyle::Any, true, false))
             }
             _ => None,
         };
-        support.map(|(style, requires_compiler)| (target(path, node), declaration.clone(), style, requires_compiler))
+        support.map(|(style, requires_compiler, rename_implementations)| {
+            (target(path, node), declaration.clone(), style, requires_compiler, rename_implementations)
+        })
     }
 
     pub fn prepare_rename(&self, path: &Path, offset: usize) -> Option<Target> {
-        self.rename_symbol(path, offset).map(|(selection, _, _, _)| selection)
+        self.rename_symbol(path, offset).map(|(selection, _, _, _, _)| selection)
     }
 
     pub fn rename(&self, path: &Path, offset: usize, new_name: &str) -> Result<RenameResult, &'static str> {
-        let (selection, declaration, style, requires_compiler) = self.rename_symbol(path, offset)
+        let (selection, declaration, style, requires_compiler, rename_implementations) = self.rename_symbol(path, offset)
             .ok_or("Choose a uniquely resolved local, function, type, constant, trait, service, layer, or operation.")?;
         let mut chars = new_name.bytes();
         let valid_start = chars.next().is_some_and(|c| match style {
@@ -463,7 +466,7 @@ impl Workspace {
         }
 
         let mut affected = self.references(path, offset, true);
-        let implementation_declarations = if requires_compiler {
+        let implementation_declarations = if rename_implementations {
             self.implementations(path, offset)
         } else {
             vec![]
@@ -1412,13 +1415,16 @@ mod tests {
     #[test]
     fn expanded_rename_covers_types_and_service_implementations() {
         let type_files = [
-            ("model.blood", "struct Con|fig {}\n"),
+            ("model.blood", "trait Show {}\nstruct Con|fig {}\nimpl Show for Config {}\n"),
             ("main.blood", "fn load(value: Config) -> Config { value }\n"),
         ];
         let (workspace, offset) = marked(&type_files, "model.blood");
         let rename = workspace.rename(Path::new("model.blood"), offset, "Settings").unwrap();
         assert!(rename.requires_compiler);
-        assert_eq!(rename.targets.len(), 3);
+        assert_eq!(rename.targets.len(), 4);
+        assert!(!rename.targets.iter().any(|target| {
+            workspace.document(&target.path).is_some_and(|document| &document.text[target.start..target.end] == "Show")
+        }));
         assert!(workspace.rename(Path::new("model.blood"), offset, "settings").is_err());
 
         let service_files = [

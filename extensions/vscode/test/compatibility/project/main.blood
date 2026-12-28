@@ -2,6 +2,8 @@ namespace compat
 
 fn compute() -> i32 {
     let value = answer()
+    let config = make_config()
+    let _ = config.value
     value
 }
 

@@ -227,7 +227,8 @@ fn workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {
 }
 
 fn path_of(uri: &Uri) -> Option<PathBuf> {
-    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
+    let path = url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()?;
+    Some(path.canonicalize().unwrap_or(path))
 }
 
 fn uri_of(path: &std::path::Path) -> Option<Uri> {
@@ -527,6 +528,8 @@ fn validate_rename(
         .output()
         .map_err(|_| "Could not start Blood to validate the rename.")?;
     if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        eprintln!("rename validation failed: {}", detail.trim());
         return Err("Blood rejected the renamed workspace; no edit was applied.");
     }
     Ok(())
