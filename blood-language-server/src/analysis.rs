@@ -477,7 +477,19 @@ impl Workspace {
             }
         }
 
+        let declarations = self.declarations();
+        let field = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Field);
         let mut affected = self.references(path, offset, true);
+        let pattern_labels = if let Some(field) = field {
+            self.shorthand_pattern_labels(&declarations, field)?
+        } else {
+            vec![]
+        };
+        for label in &pattern_labels {
+            if !affected.contains(label) {
+                affected.push(label.clone());
+            }
+        }
         let implementation_declarations = if rename_implementations {
             self.implementations(path, offset)
         } else {
@@ -491,7 +503,6 @@ impl Workspace {
         if !affected.contains(&declaration) || !affected.contains(&selection) {
             return Err("Could not verify every rename location.");
         }
-        let declarations = self.declarations();
         let function = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Function);
         let home = self.document(&declaration.path).expect("indexed declaration");
         let binding = name_at(home, declaration.start).expect("verified declaration");
@@ -506,7 +517,11 @@ impl Workspace {
                 }
                 continue;
             }
-            let resolved_here = self.resolve(&declarations, &edit.path, document, node);
+            let resolved_here = if pattern_labels.contains(edit) {
+                initializer_fields(document, node, &declarations)
+            } else {
+                self.resolve(&declarations, &edit.path, document, node)
+            };
             let shorthand = shorthand_field(node).is_some();
             let unsafe_role = node.parent().is_some_and(|parent| {
                 matches!(parent.kind(), "argument" | "type_segment")
@@ -531,7 +546,6 @@ impl Workspace {
                 }
             }
         }
-        let field = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Field);
         let edits: Vec<RenameEdit> = affected.into_iter().map(|edit| {
             let document = self.document(&edit.path).expect("indexed rename location");
             let node = name_at(document, edit.start).expect("verified rename location");
@@ -550,6 +564,35 @@ impl Workspace {
         }).collect();
         let requires_compiler = requires_compiler || edits.iter().any(|edit| edit.replacement != new_name);
         Ok(RenameResult { edits, requires_compiler, requires_blood_0_0_26 })
+    }
+
+    /// A shorthand pattern token declares a local, so ordinary references
+    /// resolve to the binding. A field rename also needs the token's label.
+    fn shorthand_pattern_labels(&self, declarations: &[Declaration], field: &Declaration) -> Result<Vec<Target>, &'static str> {
+        let mut labels = Vec::new();
+        for (path, document) in &self.documents {
+            let mut nodes = vec![document.tree.root_node()];
+            while let Some(node) = nodes.pop() {
+                nodes.extend(node.named_children(&mut node.walk()));
+                if !is_name(node) || strip_raw(document.text_of(node)) != field.name
+                    || shorthand_field(node).is_none() || pattern_owner(node).is_none()
+                {
+                    continue;
+                }
+                let fields = initializer_fields(document, node, declarations);
+                if !fields.contains(&field.target) {
+                    continue;
+                }
+                if fields.len() != 1 {
+                    return Err("A shorthand pattern field could not be resolved uniquely.");
+                }
+                if field.name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    return Err("Expanding this uppercase shorthand could change the pattern. Rename its local binding first.");
+                }
+                labels.push(target(path, node));
+            }
+        }
+        Ok(labels)
     }
 
     pub fn validation_root(&self, path: &Path) -> Option<&Path> {
@@ -933,8 +976,7 @@ fn is_value_name(node: Node) -> bool {
     }
 }
 
-/// The field declaration named by a struct initializer label. A shorthand initializer has two
-/// meanings at once: its label resolves here, while its value resolves to a local binding.
+/// The struct field named by a constructor or destructuring label.
 fn initializer_fields(document: &Document, node: Node, declarations: &[Declaration]) -> Vec<Target> {
     let Some(initializer) = node.parent().filter(|parent| parent.kind() == "field_initializer") else {
         return vec![];
@@ -946,13 +988,19 @@ fn initializer_fields(document: &Document, node: Node, declarations: &[Declarati
         return vec![];
     };
     let Some(head) = construct.named_child(0) else { return vec![] };
-    let names = dotted_names(head).or_else(|| head.child_by_field_name("value").and_then(dotted_names));
-    let Some(owner) = names.and_then(|names| names.last().copied()) else { return vec![] };
-    let owner = strip_raw(document.text_of(owner));
+    let Some(names) = dotted_names(head).or_else(|| {
+        (head.kind() == "applied_head").then(|| head.named_child(0)).flatten().and_then(dotted_names)
+    }) else { return vec![] };
+    let Some((owner, prefix)) = names.split_last() else { return vec![] };
+    let owner = strip_raw(document.text_of(*owner));
+    let namespace = (!prefix.is_empty()).then(|| {
+        prefix.iter().map(|node| strip_raw(document.text_of(*node))).collect::<Vec<_>>().join(".")
+    });
     let field = strip_raw(document.text_of(node));
     declarations.iter()
         .filter(|declaration| declaration.kind == Kind::Field
             && declaration.owner.as_deref() == Some(owner)
+            && namespace.as_ref().is_none_or(|namespace| declaration.namespace.as_ref() == Some(namespace))
             && declaration.name == field)
         .map(|declaration| declaration.target.clone())
         .collect()
@@ -1535,6 +1583,29 @@ mod tests {
         let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
         assert_eq!(renamed,
             "struct Pair { value: u64 }\nfn f(amount: u64) -> Pair { Pair { value: amount } }\n");
+    }
+
+    #[test]
+    fn renames_struct_field_labels_in_destructuring_without_renaming_bindings() {
+        let path = Path::new("main.blood");
+        let (workspace, offset) = marked(&[
+            ("model.blood", "namespace model\nstruct Record { val|ue: u64 }\n"),
+            ("other.blood", "namespace other\nstruct Record { value: u64 }\n"),
+            ("main.blood", "fn read(record: model.Record, other: other.Record) -> u64 {\n    let model.Record { value } = record\n    let model.Record { value: second } = record\n    let other.Record { value: third } = other\n    value + second + third\n}\n"),
+        ], "model.blood");
+        let rename = workspace.rename(Path::new("model.blood"), offset, "amount").unwrap();
+        assert!(rename.requires_compiler);
+        let renamed: HashMap<_, _> = workspace.documents_with_edits(&rename.edits).into_iter().collect();
+        assert_eq!(renamed[Path::new("model.blood")], "namespace model\nstruct Record { amount: u64 }\n");
+        assert_eq!(renamed[Path::new("other.blood")], "namespace other\nstruct Record { value: u64 }\n");
+        assert_eq!(renamed[path], "fn read(record: model.Record, other: other.Record) -> u64 {\n    let model.Record { amount: value } = record\n    let model.Record { amount: second } = record\n    let other.Record { value: third } = other\n    value + second + third\n}\n");
+    }
+
+    #[test]
+    fn refuses_field_rename_when_uppercase_shorthand_would_stop_binding_a_local() {
+        let (workspace, offset) = marked(&[("main.blood",
+            "const LIMIT: u64 = 42u64\nstruct Record { LI|MIT: u64 }\nfn read(record: Record) -> u64 {\n    let Record { LIMIT } = record\n    LIMIT\n}\n")], "main.blood");
+        assert!(workspace.rename(Path::new("main.blood"), offset, "amount").is_err());
     }
 
     #[test]

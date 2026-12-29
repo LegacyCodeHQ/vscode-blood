@@ -163,8 +163,8 @@ def probe_server(command, project, environment, standalone):
                 result = reply["result"]
                 if standalone and (not advertised or not has_result(method, result)):
                     raise AssertionError(f"{method}: expected an advertised capability and results")
-                if standalone and method == "textDocument/rename" and "amount: value" not in rename_texts(result):
-                    raise AssertionError("field rename did not expand the shorthand initializer")
+                if standalone and method == "textDocument/rename" and rename_texts(result).count("amount: value") != 2:
+                    raise AssertionError("field rename should expand both the shorthand initializer and pattern")
                 support[method] = "Supported" if advertised else "Responds without advertising"
             server.request("shutdown")
             server.send("exit")

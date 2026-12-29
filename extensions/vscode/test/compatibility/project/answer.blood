@@ -26,3 +26,8 @@ fn make_config() -> Config {
 fn wrap_config(value: i32) -> Config {
     Config { value }
 }
+
+fn unwrap_config(config: Config) -> i32 {
+    let Config { value } = config
+    value
+}

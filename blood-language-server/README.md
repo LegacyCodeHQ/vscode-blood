@@ -30,8 +30,10 @@ It indexes every `.blood` file in the workspace and supports:
   functions, types, struct fields, enum variants, constants, traits, services,
   layers, and trait or service operations. Field-aware edits expand shorthand
   such as `Pair { value }` when the field or captured local changes. Rename
-  also expands shorthand when renaming a local bound directly in a
-  `let` or `let assert` destructuring pattern. Uppercase shorthand pattern
+  also expands shorthand struct patterns when renaming a field, preserving
+  the local binding. For an uppercase shorthand field, rename its local
+  binding first. Local rename supports shorthand bindings directly in
+  `let` and `let assert` destructuring patterns. Uppercase shorthand pattern
   bindings require Blood 0.0.26 or newer. Expanded workspace renames are
   staged in a temporary copy and must pass `blood check` before an edit is
   returned.
