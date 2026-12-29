@@ -31,3 +31,30 @@ fn unwrap_config(config: Config) -> i32 {
     let Config { value } = config
     value
 }
+
+enum Reply {
+    Ok { payload: i32 },
+    Err { payload: i32 },
+}
+
+fn make_reply(payload: i32) -> Reply {
+    Reply.Ok { payload }
+}
+
+fn reply_number(reply: Reply) -> i32 {
+    match reply {
+        Reply.Ok { payload } => payload,
+        Reply.Err { payload: error_code } => error_code,
+    }
+}
+
+fn explicit_reply() -> Reply {
+    Reply.Ok { payload: 2 }
+}
+
+fn explicit_reply_number(reply: Reply) -> i32 {
+    match reply {
+        Reply.Ok { payload: number } => number,
+        Reply.Err { payload: error_code } => error_code,
+    }
+}

@@ -129,8 +129,8 @@ enum RenameStyle {
     Any,
 }
 
-/// A top-level declaration. `owner` is set for members: a method's type in `fn Teddy.find`, an
-/// enum for its variants, a service for its operations.
+/// A top-level declaration or member. A payload field's owner includes both
+/// the enum and variant, such as `Reply.Ok`.
 #[derive(Debug, Clone)]
 pub(crate) struct Declaration {
     pub(crate) owner: Option<String>,
@@ -976,7 +976,7 @@ fn is_value_name(node: Node) -> bool {
     }
 }
 
-/// The struct field named by a constructor or destructuring label.
+/// The field named by a struct or enum variant constructor or pattern.
 fn initializer_fields(document: &Document, node: Node, declarations: &[Declaration]) -> Vec<Target> {
     let Some(initializer) = node.parent().filter(|parent| parent.kind() == "field_initializer") else {
         return vec![];
@@ -991,17 +991,22 @@ fn initializer_fields(document: &Document, node: Node, declarations: &[Declarati
     let Some(names) = dotted_names(head).or_else(|| {
         (head.kind() == "applied_head").then(|| head.named_child(0)).flatten().and_then(dotted_names)
     }) else { return vec![] };
+    let names: Vec<_> = names.iter().map(|node| strip_raw(document.text_of(*node))).collect();
     let Some((owner, prefix)) = names.split_last() else { return vec![] };
-    let owner = strip_raw(document.text_of(*owner));
-    let namespace = (!prefix.is_empty()).then(|| {
-        prefix.iter().map(|node| strip_raw(document.text_of(*node))).collect::<Vec<_>>().join(".")
+    let struct_namespace = prefix.join(".");
+    let variant = prefix.split_last().map(|(enum_name, namespace)| {
+        (format!("{enum_name}.{owner}"), namespace.join("."))
     });
     let field = strip_raw(document.text_of(node));
+    let matches_owner = |declaration: &Declaration, owner: &str, namespace: &str| {
+        declaration.owner.as_deref() == Some(owner)
+            && (namespace.is_empty() || declaration.namespace.as_deref() == Some(namespace))
+    };
     declarations.iter()
         .filter(|declaration| declaration.kind == Kind::Field
-            && declaration.owner.as_deref() == Some(owner)
-            && namespace.as_ref().is_none_or(|namespace| declaration.namespace.as_ref() == Some(namespace))
-            && declaration.name == field)
+            && declaration.name == field
+            && (matches_owner(declaration, owner, &struct_namespace)
+                || variant.as_ref().is_some_and(|(owner, namespace)| matches_owner(declaration, owner, namespace))))
         .map(|declaration| declaration.target.clone())
         .collect()
 }
@@ -1362,6 +1367,22 @@ fn document_namespace(document: &Document) -> Option<String> {
             .collect::<Vec<_>>().join("."))
 }
 
+fn collect_fields(path: &Path, document: &Document, container: Node, owner: &str, namespace: &Option<String>, out: &mut Vec<Declaration>) {
+    for field in named_children(container).into_iter().filter(|node| node.kind() == "field") {
+        let Some(name) = field.child_by_field_name("name") else { continue };
+        let field_type = field.child_by_field_name("type").map(|node| document.text_of(node).to_string());
+        out.push(Declaration {
+            owner: Some(owner.to_string()),
+            name: strip_raw(document.text_of(name)).to_string(),
+            kind: Kind::Field,
+            detail: field_type.clone(),
+            namespace: namespace.clone(),
+            value_type: field_type,
+            target: target(path, name),
+        });
+    }
+}
+
 fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declaration>) {
     let root = document.tree.root_node();
     let mut cursor = root.walk();
@@ -1414,21 +1435,8 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     value_type: type_text("type"),
                     target: target(path, last),
                 });
-                // A struct's fields are its members.
                 if kind == Kind::Struct {
-                    for field in named_children(item).into_iter().filter(|f| f.kind() == "field") {
-                        let (Some(field_name), field_type) = (field.child_by_field_name("name"), field.child_by_field_name("type")) else { continue };
-                        let field_type = field_type.map(|t| document.text_of(t).to_string());
-                        out.push(Declaration {
-                            owner: Some(struct_name.clone()),
-                            name: strip_raw(document.text_of(field_name)).to_string(),
-                            kind: Kind::Field,
-                            detail: field_type.clone(),
-                            namespace: namespace.clone(),
-                            value_type: field_type,
-                            target: target(path, field_name),
-                        });
-                    }
+                    collect_fields(path, document, item, &struct_name, &namespace, out);
                 }
             }
             "enum_item" | "service_item" | "trait_item" => {
@@ -1452,15 +1460,19 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                 for member in named_children(item).into_iter().filter(|member| matches!(member.kind(), "variant" | "fn_item" | "const_item")) {
                     if let Some(member_name) = member.child_by_field_name("name") {
                         let kind = if member.kind() == "const_item" { Kind::Constant } else { member_kind };
+                        let name = strip_raw(document.text_of(member_name));
                         out.push(Declaration {
                             owner: Some(type_name.clone()),
-                            name: strip_raw(document.text_of(member_name)).to_string(),
+                            name: name.to_string(),
                             kind,
                             detail: (member.kind() == "fn_item").then(|| signature(document, member)),
                             namespace: namespace.clone(),
                             value_type: member.child_by_field_name("return").map(|t| document.text_of(t).to_string()),
                             target: target(path, member_name),
                         });
+                        if kind == Kind::EnumMember {
+                            collect_fields(path, document, member, &format!("{type_name}.{name}"), &namespace, out);
+                        }
                     }
                 }
             }
@@ -1583,6 +1595,20 @@ mod tests {
         let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
         assert_eq!(renamed,
             "struct Pair { value: u64 }\nfn f(amount: u64) -> Pair { Pair { value: amount } }\n");
+    }
+
+    #[test]
+    fn renames_named_payload_fields_only_on_the_selected_variant() {
+        let model = Path::new("model.blood");
+        let main = Path::new("main.blood");
+        let source = "namespace model\nenum Reply { Ok { val|ue: u64 }, Err { value: u64 } }\n";
+        let uses = "fn make(value: u64) -> model.Reply { model.Reply.Ok { value } }\nfn other() -> model.Reply { model.Reply.Err { value: 1u64 } }\nfn read(reply: model.Reply) -> u64 {\n    match reply {\n        model.Reply.Ok { value } => value,\n        model.Reply.Err { value: problem } => problem,\n    }\n}\nfn explicit() -> model.Reply { model.Reply.Ok { value: 2u64 } }\n";
+        let (workspace, offset) = marked(&[("model.blood", source), ("main.blood", uses)], "model.blood");
+        let rename = workspace.rename(model, offset, "amount").unwrap();
+        assert!(rename.requires_compiler);
+        let renamed: HashMap<_, _> = workspace.documents_with_edits(&rename.edits).into_iter().collect();
+        assert_eq!(renamed[model], "namespace model\nenum Reply { Ok { amount: u64 }, Err { value: u64 } }\n");
+        assert_eq!(renamed[main], "fn make(value: u64) -> model.Reply { model.Reply.Ok { amount: value } }\nfn other() -> model.Reply { model.Reply.Err { value: 1u64 } }\nfn read(reply: model.Reply) -> u64 {\n    match reply {\n        model.Reply.Ok { amount: value } => value,\n        model.Reply.Err { value: problem } => problem,\n    }\n}\nfn explicit() -> model.Reply { model.Reply.Ok { amount: 2u64 } }\n");
     }
 
     #[test]

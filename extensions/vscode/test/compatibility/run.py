@@ -166,6 +166,17 @@ def probe_server(command, project, environment, standalone):
                 if standalone and method == "textDocument/rename" and rename_texts(result).count("amount: value") != 2:
                     raise AssertionError("field rename should expand both the shorthand initializer and pattern")
                 support[method] = "Supported" if advertised else "Responds without advertising"
+            if standalone:
+                variant_rename = server.request("textDocument/rename", {
+                    "textDocument": {"uri": answer_uri},
+                    "position": position(answer_source, "payload: 2"),
+                    "newName": "score",
+                })
+                if "error" in variant_rename:
+                    raise AssertionError(f"enum payload rename: {variant_rename['error']}")
+                expected = ["score", "score", "score", "score: payload", "score: payload"]
+                if sorted(rename_texts(variant_rename["result"])) != expected:
+                    raise AssertionError("enum payload rename did not preserve the other variant and local bindings")
             server.request("shutdown")
             server.send("exit")
             if process.wait(timeout=10):
