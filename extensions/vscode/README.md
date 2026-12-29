@@ -20,8 +20,9 @@ code completion, and cross-file navigation in VS Code.
 Basic syntax highlighting is available with either server or with no server
 running. The extension bundles Anomaly's
 [TextMate grammar from Blood v0.0.24](https://github.com/anomalyco/blood/tree/v0.0.24/editors/textmate)
-under its [MIT license](syntaxes/LICENSE). When updating it, copy the upstream
-grammar and associated license together and update the version linked here.
+under its [MIT license](syntaxes/LICENSE). The grammar is byte-identical in
+Blood v0.0.25. When updating it, copy the upstream grammar and associated license
+together and update the version linked here.
 
 ## Language server
 
@@ -125,7 +126,8 @@ the repository's Actions tab and enter a published Blood version such as
 `0.0.24`. The extension release workflow also runs this check on the packaged
 VSIX before publishing. It tests both backends on macOS arm64 for cross-file
 definition, hover, and live compiler diagnostics, and reports which server
-handles completion, references, document highlights, and semantic tokens.
+handles editing requests, including completion, inlay hints, signature help,
+type definitions, implementations, and rename.
 If upstream adds one of these features, the report records it and the check
 continues.
 
