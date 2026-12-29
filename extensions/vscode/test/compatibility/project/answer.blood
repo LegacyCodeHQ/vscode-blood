@@ -43,8 +43,8 @@ fn make_reply(payload: i32) -> Reply {
 
 fn reply_number(reply: Reply) -> i32 {
     match reply {
-        Reply.Ok { payload } => payload,
-        Reply.Err { payload: error_code } => error_code,
+        .Ok { payload } => payload,
+        .Err { payload: error_code } => error_code,
     }
 }
 
@@ -54,7 +54,7 @@ fn explicit_reply() -> Reply {
 
 fn explicit_reply_number(reply: Reply) -> i32 {
     match reply {
-        Reply.Ok { payload: number } => number,
+        .Ok { payload: number } => number,
         Reply.Err { payload: error_code } => error_code,
     }
 }

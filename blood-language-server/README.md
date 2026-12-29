@@ -35,8 +35,9 @@ It indexes every `.blood` file in the workspace and supports:
   binding first. Local rename supports shorthand bindings directly in
   `let` and `let assert` destructuring patterns. Uppercase shorthand pattern
   bindings require Blood 0.0.26 or newer. Named enum payload fields can be
-  renamed in constructors and patterns with an explicit enum name, such as
-  `Reply.Ok { value }`. Expanded workspace renames are staged in a temporary
+  renamed in constructors and patterns such as `Reply.Ok { value }`, and in
+  inferred arms such as `.Ok { value }` when matching an explicitly typed local.
+  Expanded workspace renames are staged in a temporary
   copy and must pass `blood check` before an edit is returned.
 - Document highlight: the uses of the name under the cursor in the current
   file, with its declaration marked as a write.

@@ -590,9 +590,17 @@ impl Workspace {
             let mut nodes = vec![document.tree.root_node()];
             while let Some(node) = nodes.pop() {
                 nodes.extend(node.named_children(&mut node.walk()));
-                if !is_name(node) || strip_raw(document.text_of(node)) != field.name
-                    || shorthand_field(node).is_none() || pattern_owner(node).is_none()
+                if !is_name(node) || strip_raw(document.text_of(node)) != field.name {
+                    continue;
+                }
+                if let Some((_, variant)) = field.owner.as_deref().and_then(|owner| owner.rsplit_once('.'))
+                    && let Some((subject, implicit)) = labeled_construct(node).and_then(implicit_match_pattern)
+                    && strip_raw(document.text_of(implicit)) == variant
+                    && match_subject_enum(document, subject, declarations).is_none()
                 {
+                    return Err("An inferred variant pattern's enum could not be resolved.");
+                }
+                if shorthand_field(node).is_none() || pattern_owner(node).is_none() {
                     continue;
                 }
                 let fields = initializer_fields(document, node, declarations);
@@ -1024,17 +1032,61 @@ fn is_value_name(node: Node) -> bool {
     }
 }
 
+fn labeled_construct(node: Node) -> Option<Node> {
+    let initializer = node.parent().filter(|parent| parent.kind() == "field_initializer")?;
+    if initializer.child_by_field_name("name") != Some(node) {
+        return None;
+    }
+    initializer.parent().filter(|parent| parent.kind() == "construct_expr")
+}
+
+/// The subject and variant name for a direct `.Variant { ... }` match arm.
+fn implicit_match_pattern(construct: Node) -> Option<(Node, Node)> {
+    let head = construct.named_child(0).filter(|node| node.kind() == "implicit_variant")?;
+    let variant = head.named_child(0).filter(|node| is_name(*node))?;
+    let arm = construct.parent().filter(|node| node.kind() == "match_arm")?;
+    if arm.child_by_field_name("pattern") != Some(construct) {
+        return None;
+    }
+    let matcher = arm.parent().filter(|node| node.kind() == "match_expr")?;
+    Some((matcher.child_by_field_name("value")?, variant))
+}
+
+fn match_subject_enum<'a>(document: &Document, subject: Node, declarations: &'a [Declaration]) -> Option<&'a Declaration> {
+    let names = dotted_names(subject)?;
+    let [name] = names.as_slice() else { return None };
+    let binding = find_local(document, *name, strip_raw(document.text_of(*name)))?;
+    // A type annotation on a destructuring pattern belongs to the whole
+    // pattern, not to the individual names it introduces.
+    let owner = binding_owner(binding)?;
+    if owner.kind() == "let_statement"
+        && !owner.child_by_field_name("pattern").and_then(dotted_names).is_some_and(|names| names == [binding])
+    {
+        return None;
+    }
+    let ty = binding_type(document, binding)?;
+    let path = type_path_head(&ty)?;
+    let mut types = declarations.iter().filter(|item| {
+        matches!(item.kind, Kind::Enum | Kind::Struct)
+            && matches_type_path(path, &item.name, item.namespace.as_deref())
+    });
+    let item = types.next()?;
+    (item.kind == Kind::Enum && types.next().is_none()).then_some(item)
+}
+
 /// The field named by a struct or enum variant constructor or pattern.
 fn initializer_fields(document: &Document, node: Node, declarations: &[Declaration]) -> Vec<Target> {
-    let Some(initializer) = node.parent().filter(|parent| parent.kind() == "field_initializer") else {
-        return vec![];
-    };
-    if initializer.child_by_field_name("name") != Some(node) {
-        return vec![];
+    let Some(construct) = labeled_construct(node) else { return vec![] };
+    let field_name = strip_raw(document.text_of(node));
+    if let Some((subject, variant)) = implicit_match_pattern(construct) {
+        let Some(enumeration) = match_subject_enum(document, subject, declarations) else { return vec![] };
+        let owner = format!("{}.{}", enumeration.name, strip_raw(document.text_of(variant)));
+        return declarations.iter().filter(|field| {
+            field.kind == Kind::Field && field.name == field_name
+                && field.owner.as_deref() == Some(owner.as_str())
+                && field.namespace == enumeration.namespace
+        }).map(|field| field.target.clone()).collect();
     }
-    let Some(construct) = initializer.parent().filter(|parent| parent.kind() == "construct_expr") else {
-        return vec![];
-    };
     let Some(head) = construct.named_child(0) else { return vec![] };
     let Some(names) = dotted_names(head).or_else(|| {
         (head.kind() == "applied_head").then(|| head.named_child(0)).flatten().and_then(dotted_names)
@@ -1045,14 +1097,13 @@ fn initializer_fields(document: &Document, node: Node, declarations: &[Declarati
     let variant = prefix.split_last().map(|(enum_name, namespace)| {
         (format!("{enum_name}.{owner}"), namespace.join("."))
     });
-    let field = strip_raw(document.text_of(node));
     let matches_owner = |declaration: &Declaration, owner: &str, namespace: &str| {
         declaration.owner.as_deref() == Some(owner)
             && (namespace.is_empty() || declaration.namespace.as_deref() == Some(namespace))
     };
     declarations.iter()
         .filter(|declaration| declaration.kind == Kind::Field
-            && declaration.name == field
+            && declaration.name == field_name
             && (matches_owner(declaration, owner, &struct_namespace)
                 || variant.as_ref().is_some_and(|(owner, namespace)| matches_owner(declaration, owner, namespace))))
         .map(|declaration| declaration.target.clone())
@@ -1636,6 +1687,32 @@ mod tests {
         let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
         assert_eq!(renamed,
             "struct Pair { value: u64 }\nfn f(amount: u64) -> Pair { Pair { value: amount } }\n");
+    }
+
+    #[test]
+    fn renames_inferred_match_fields_of_only_the_typed_variant() {
+        let model = Path::new("model.blood");
+        let main = Path::new("main.blood");
+        let source = "namespace model\nenum Reply { Ok { val|ue: u64 }, Err { value: u64 } }\n";
+        let other = "namespace other\nenum Reply { Ok { value: u64 } }\n";
+        let uses = "fn read(reply: model.Reply) -> u64 {\n    match reply {\n        .Ok { value } => value,\n        .Err { value: problem } => problem,\n    }\n}\nfn read_other(reply: other.Reply) -> u64 { match reply { .Ok { value } => value } }\n";
+        let (workspace, offset) = marked(&[("model.blood", source), ("other.blood", other), ("main.blood", uses)], "model.blood");
+        let rename = workspace.rename(model, offset, "amount").unwrap();
+        assert!(rename.requires_compiler);
+        let renamed: HashMap<_, _> = workspace.documents_with_edits(&rename.edits).into_iter().collect();
+        assert_eq!(renamed[model], "namespace model\nenum Reply { Ok { amount: u64 }, Err { value: u64 } }\n");
+        assert_eq!(renamed[main], uses.replacen(".Ok { value }", ".Ok { amount: value }", 1));
+        assert_eq!(renamed[Path::new("other.blood")], other);
+    }
+
+    #[test]
+    fn refuses_inferred_match_field_rename_when_subject_type_is_unknown() {
+        let source = "enum Reply { Ok { val|ue: u64 } }\nfn read() -> u64 {\n    let reply = make_reply()\n    match reply { .Ok { value: number } => number }\n}\n";
+        let (workspace, offset) = marked(&[("main.blood", source)], "main.blood");
+        assert!(matches!(
+            workspace.rename(Path::new("main.blood"), offset, "amount"),
+            Err("An inferred variant pattern's enum could not be resolved.")
+        ));
     }
 
     #[test]
