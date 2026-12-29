@@ -1,5 +1,6 @@
 import { basename, isAbsolute } from "node:path";
-import { CancellationToken, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfileKind, TestRunRequest, Uri, tests, window, workspace } from "vscode";
+import { CancellationToken, CancellationTokenSource, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfileKind, TestRunRequest, Uri, tests, window, workspace } from "vscode";
+import { continuousTests } from "./continuousTests";
 import { bloodExecutable, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { testProfileArgs } from "./testProfileArgs";
 
@@ -37,7 +38,7 @@ interface Case {
 
 function selectedCases(request: TestRunRequest, cases: Iterable<Case>): Case[] {
   const includes = (items: readonly TestItem[], item: TestItem): boolean =>
-    items.includes(item) || (item.parent !== undefined && includes(items, item.parent));
+    items.some(candidate => candidate.id === item.id) || (item.parent !== undefined && includes(items, item.parent));
   return [...cases].filter(({ item }) =>
     (!request.include || includes(request.include, item)) && !includes(request.exclude ?? [], item));
 }
@@ -60,6 +61,8 @@ function reportCase(run: TestRun, test: Case, choice?: Choice): void {
 export function registerTesting(): Disposable {
   const controller = tests.createTestController("blood", "Blood");
   const cases = new Map<string, Case>();
+  const watcher = workspace.createFileSystemWatcher("**/*.blood");
+  const continuousSessions = new Set<CancellationTokenSource>();
   let discovery: Promise<void> | undefined;
 
   async function refresh(): Promise<void> {
@@ -122,7 +125,7 @@ export function registerTesting(): Disposable {
   controller.refreshHandler = discover;
 
   async function runTests(request: TestRunRequest, cancellation: CancellationToken, replay: boolean,
-    profileArgs: readonly string[] = []): Promise<void> {
+    profileArgs: readonly string[] = [], changedPaths: ReadonlySet<string> = new Set()): Promise<void> {
     const run = controller.createTestRun(request);
     const abort = new AbortController();
     const listener = cancellation.onCancellationRequested(() => abort.abort());
@@ -130,7 +133,9 @@ export function registerTesting(): Disposable {
     try {
       if (!workspace.isTrusted) return;
       if (!cases.size && !request.include) await discover();
-      const selected = selectedCases(request, cases.values());
+      const paths = [...changedPaths];
+      const selected = selectedCases(request, cases.values()).filter(test =>
+        !paths.length || paths.some(path => path.startsWith(test.root.toString() + "/")));
       if (!selected.length) return;
       const groups = new Map<string, Case[]>();
       for (const test of selected) {
@@ -151,7 +156,7 @@ export function registerTesting(): Disposable {
           for (const test of group) run.errored(test.item, new TestMessage("Blood compiler not found."));
           continue;
         }
-        if (!await saveBloodProject(root)) {
+        if (!request.continuous && !await saveBloodProject(root)) {
           for (const test of group) run.errored(test.item, new TestMessage("Save Blood sources before running tests."));
           continue;
         }
@@ -185,7 +190,41 @@ export function registerTesting(): Disposable {
     }
   }
 
-  controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) => runTests(request, token, false), true);
+  async function runContinuously(request: TestRunRequest, token: CancellationToken): Promise<void> {
+    if (!workspace.isTrusted || token.isCancellationRequested) return;
+    const cancellation = new CancellationTokenSource();
+    const stopOnCancellation = token.onCancellationRequested(() => cancellation.cancel());
+    if (token.isCancellationRequested) cancellation.cancel();
+    continuousSessions.add(cancellation);
+    const session = continuousTests(async paths => {
+      try {
+        await discover();
+        if (!cancellation.token.isCancellationRequested) await runTests(request, cancellation.token, false, [], paths);
+      } catch (error) {
+        if (!cancellation.token.isCancellationRequested) void window.showErrorMessage(`Blood tests: ${String(error)}`);
+      }
+    }, 300);
+    function changed(uri: Uri): void {
+      if (uri.scheme === "file" && workspace.getWorkspaceFolder(uri)) session.changed(uri.toString());
+    }
+    const changes = Disposable.from(watcher.onDidCreate(changed), watcher.onDidChange(changed), watcher.onDidDelete(changed));
+    try {
+      session.start();
+      await new Promise<void>(resolve => {
+        if (cancellation.token.isCancellationRequested) resolve();
+        else cancellation.token.onCancellationRequested(resolve);
+      });
+    } finally {
+      changes.dispose();
+      stopOnCancellation.dispose();
+      await session.stop();
+      continuousSessions.delete(cancellation);
+      cancellation.dispose();
+    }
+  }
+
+  controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) =>
+    request.continuous ? runContinuously(request, token) : runTests(request, token, false), true, undefined, true);
   controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, true));
   const profiles = [
     { name: "Run Blood tests with seed", kind: "seed", value: "0", prompt: "Enter a Blood seed (unsigned 64-bit integer)." },
@@ -202,7 +241,6 @@ export function registerTesting(): Disposable {
       if (args && !token.isCancellationRequested) await runTests(request, token, false, args);
     });
   }
-  const watcher = workspace.createFileSystemWatcher("**/*.blood");
   let timer: ReturnType<typeof setTimeout> | undefined;
   const schedule = () => {
     // After the explorer has been opened, keep its view in sync with saved sources.
@@ -211,5 +249,8 @@ export function registerTesting(): Disposable {
     timer = setTimeout(() => void discover().catch(error => window.showWarningMessage(String(error))), 350);
   };
   return Disposable.from(controller, watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
-    watcher.onDidDelete(schedule), workspace.onDidChangeWorkspaceFolders(schedule), { dispose: () => clearTimeout(timer) });
+    watcher.onDidDelete(schedule), workspace.onDidChangeWorkspaceFolders(schedule), { dispose: () => {
+      clearTimeout(timer);
+      for (const session of continuousSessions) session.cancel();
+    } });
 }

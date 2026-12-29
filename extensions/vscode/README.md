@@ -57,6 +57,8 @@ is installed somewhere outside PATH.
 Use **Run Blood tests with seed** to reproduce a test with a specific integer
 seed. **Fuzz Blood tests** searches eligible tape-based tests with a candidate
 count or a time budget such as `30s` per test.
+Turn on **Continuous Run** in Testing to rerun selected tests when Blood
+files in their projects change on disk.
 
 ## Lint and quick fixes
 
