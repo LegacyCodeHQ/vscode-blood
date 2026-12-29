@@ -80,11 +80,14 @@ To upgrade a Blood project from 0.0.23, update its dependencies with Blood
 [Blood 0.0.24 upgrade notes](https://github.com/anomalyco/blood/releases/tag/v0.0.24#upgrade)
 for how to apply the migration.
 
-## Standard library source
+## Library source
 
 Use **Go to Definition** on a qualified standard library symbol such as
 `std.json.encode`. If the configured compiler can resolve it, VS Code opens
 the declaration in a read-only editor.
+
+Go to Definition also opens compiler-resolved source files from fetched
+packages in a read-only editor. It uses the compiler's existing package cache.
 
 ## Save and rename
 

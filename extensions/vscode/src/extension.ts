@@ -8,6 +8,7 @@ import { registerLint } from "./lint";
 import { isLengthDiagnostic } from "./lengthFix";
 import { isMatchDiagnostic } from "./matchFix";
 import { isFieldDiagnostic } from "./fieldFix";
+import { PACKAGE_SOURCE_SCHEME, registerPackageSource } from "./packageSource";
 import { registerTesting } from "./testing";
 import { registerStandardLibrary, STANDARD_LIBRARY_SCHEME } from "./standardLibrary";
 import { registerTasks } from "./tasks";
@@ -34,7 +35,9 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 export async function activate(context: ExtensionContext): Promise<void> {
   const compilerFixDiagnostics = new Map<string, PublishDiagnosticsParams>();
   const standardLibrary = registerStandardLibrary();
-  context.subscriptions.push(standardLibrary.provider);
+  const packages = registerPackageSource();
+  context.subscriptions.push(standardLibrary.provider, packages.provider);
+  const librarySchemes = new Set([STANDARD_LIBRARY_SCHEME, PACKAGE_SOURCE_SCHEME]);
   context.subscriptions.push(registerTesting(), registerLint(compilerFixDiagnostics), registerDebugging(), registerTasks(),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
@@ -61,14 +64,14 @@ export async function activate(context: ExtensionContext): Promise<void> {
     documentSelector: [{ language: "blood" }],
     middleware: {
       async didOpen(document, next) {
-        if (document.uri.scheme !== STANDARD_LIBRARY_SCHEME) await next(document);
+        if (!librarySchemes.has(document.uri.scheme)) await next(document);
       },
       async didClose(document, next) {
-        if (document.uri.scheme !== STANDARD_LIBRARY_SCHEME) await next(document);
+        if (!librarySchemes.has(document.uri.scheme)) await next(document);
       },
       async provideDefinition(document, position, token, next) {
         const result = await next(document, position, token);
-        if (result && (!Array.isArray(result) || result.length)) return result;
+        if (result && (!Array.isArray(result) || result.length)) return packages.readonlyDefinitions(result);
         return await standardLibrary.definition(document, position, token, async symbol => {
           const runningClient = client;
           if (!runningClient) return false;

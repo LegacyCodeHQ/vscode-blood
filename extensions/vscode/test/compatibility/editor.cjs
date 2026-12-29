@@ -190,6 +190,20 @@ async function checkStandardLibraryDefinition(document) {
   await replace(document, original.length, document.getText().length - original.length, '');
 }
 
+async function checkPackageDefinition(document) {
+  const original = document.getText();
+  await replace(document, original.length, 0, '\nfn use_dependency() -> u64 { fixturedep.fixture_value() }\n');
+  const definition = await until(async () => {
+    const targets = await vscode.commands.executeCommand('vscode.executeDefinitionProvider',
+      document.uri, at(document, 'fixturedep.fixture_value', 'fixturedep.'.length));
+    return targets?.find(target => target.uri?.scheme === 'blood-package');
+  }, 'Go to Definition should open the fetched package source read-only');
+  const source = await vscode.workspace.openTextDocument(definition.uri);
+  assert.equal(source.languageId, 'blood');
+  assert.equal(source.getText(definition.range), 'fixture_value');
+  await replace(document, original.length, document.getText().length - original.length, '');
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -219,7 +233,8 @@ exports.run = async function () {
   await checkMissingFields(main);
   verified += ', plus quick fixes for missing match arms and required fields';
   await checkStandardLibraryDefinition(main);
-  verified += ', plus read-only standard library definitions';
+  await checkPackageDefinition(main);
+  verified += ', plus read-only standard library and fetched package definitions';
   let note = '';
   if (!compilerOnly) {
     await checkEffectRows(main);

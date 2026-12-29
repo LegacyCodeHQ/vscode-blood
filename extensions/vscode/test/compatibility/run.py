@@ -224,6 +224,20 @@ def probe_server(command, project, environment, standalone):
 
 def test_editor(args, root, extension, mode, environment):
     project = copy_project(root, f"editor-{mode}")
+    dependency = root / f"dependency-{mode}"
+    dependency.mkdir()
+    (dependency / "package.blood").write_text('Package { name: "fixturedep", version: "0.1.0" }\n')
+    (dependency / "lib.blood").write_text("namespace fixturedep;\npub fn fixture_value() -> u64 { 7u64 }\n")
+    subprocess.run(["git", "init", "--quiet", "--template="], cwd=dependency, check=True)
+    subprocess.run(["git", "add", "package.blood", "lib.blood"], cwd=dependency, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Fixture"],
+                   cwd=dependency, check=True)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dependency, text=True).strip()
+    environment = {**environment, "BLOOD_PKG_CACHE": str(root / f"package-cache-{mode}"),
+                   "BLOOD_PKG_ALLOW_LOCAL": "1"}
+    subprocess.run([args.blood, "pkg", "add", dependency.as_uri(), "--name", "fixturedep", "--rev", revision],
+                   cwd=project, env=environment, check=True, stdout=subprocess.DEVNULL, timeout=30)
     settings = project / ".vscode"
     settings.mkdir()
     (settings / "settings.json").write_text(json.dumps({
