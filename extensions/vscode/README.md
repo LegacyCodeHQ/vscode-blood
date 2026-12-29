@@ -62,6 +62,10 @@ clones or replace retired `.copy()` calls. When Blood reports an unknown
 `.length` field and suggests `.len()`, the Quick Fix menu can apply that edit
 to the current buffer.
 
+When Blood names the uncovered cases in a non-exhaustive `match`, **Add
+missing match arms** can scaffold those cases. Replace the typed holes with
+the expression each arm should evaluate.
+
 To upgrade a Blood project from 0.0.23, update its dependencies with Blood
 0.0.24, then preview source changes with
 `blood rewrite --to 0.0.24 --from 0.0.23`. See the

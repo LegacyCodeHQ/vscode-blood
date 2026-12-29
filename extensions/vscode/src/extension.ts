@@ -6,6 +6,7 @@ import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, 
 import { registerDebugging } from "./debug";
 import { registerLint } from "./lint";
 import { isLengthDiagnostic } from "./lengthFix";
+import { isMatchDiagnostic } from "./matchFix";
 import { registerTesting } from "./testing";
 import { registerTasks } from "./tasks";
 import { bloodProject, saveBloodProject } from "./toolchain";
@@ -29,8 +30,8 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 }
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  const lengthDiagnostics = new Map<string, PublishDiagnosticsParams>();
-  context.subscriptions.push(registerTesting(), registerLint(lengthDiagnostics), registerDebugging(), registerTasks(),
+  const compilerFixDiagnostics = new Map<string, PublishDiagnosticsParams>();
+  context.subscriptions.push(registerTesting(), registerLint(compilerFixDiagnostics), registerDebugging(), registerTasks(),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
       const root = active && await bloodProject(active.uri);
@@ -62,11 +63,12 @@ export async function activate(context: ExtensionContext): Promise<void> {
           if (Message.isNotification(message) && message.method === PublishDiagnosticsNotification.method) {
             const params = message.params as PublishDiagnosticsParams;
             const uri = Uri.parse(params.uri).toString();
-            const diagnostics = params.diagnostics.filter(isLengthDiagnostic);
+            const diagnostics = params.diagnostics.filter(diagnostic =>
+              isLengthDiagnostic(diagnostic) || isMatchDiagnostic(diagnostic));
             if (params.version !== undefined && diagnostics.length) {
-              lengthDiagnostics.set(uri, { ...params, diagnostics });
+              compilerFixDiagnostics.set(uri, { ...params, diagnostics });
             } else {
-              lengthDiagnostics.delete(uri);
+              compilerFixDiagnostics.delete(uri);
             }
           }
           return next(message);

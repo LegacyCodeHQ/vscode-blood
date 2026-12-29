@@ -1,4 +1,4 @@
-interface DiagnosticText {
+export interface DiagnosticText {
   source?: string;
   code?: unknown;
   message: unknown;

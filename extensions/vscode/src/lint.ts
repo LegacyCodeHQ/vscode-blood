@@ -1,10 +1,11 @@
 import { relative } from "node:path";
 import {
-  CodeAction, CodeActionKind, Diagnostic, DiagnosticSeverity, Disposable, Range,
+  CodeAction, CodeActionKind, Diagnostic, DiagnosticSeverity, Disposable, EndOfLine, Range,
   TextDocument, WorkspaceEdit, commands, languages, window, workspace,
 } from "vscode";
 import type { PublishDiagnosticsParams } from "vscode-languageclient/node";
 import { lengthFixOffset } from "./lengthFix";
+import { matchFix } from "./matchFix";
 import { bloodExecutable, bloodProject, runBlood } from "./toolchain";
 
 interface Finding {
@@ -25,7 +26,7 @@ function replacement(title: string, document: TextDocument, diagnostic: Diagnost
   return action;
 }
 
-export function registerLint(lengthDiagnostics: Map<string, PublishDiagnosticsParams>): Disposable {
+export function registerLint(compilerFixDiagnostics: Map<string, PublishDiagnosticsParams>): Disposable {
   const diagnostics = languages.createDiagnosticCollection("blood-lint");
   const fixable = new WeakMap<Diagnostic, { version: number; source: string }>();
   const pending = new Map<string, AbortController>();
@@ -77,7 +78,7 @@ export function registerLint(lengthDiagnostics: Map<string, PublishDiagnosticsPa
   const actions = languages.registerCodeActionsProvider({ language: "blood", scheme: "file" }, {
     provideCodeActions(document, range, context) {
       const result: CodeAction[] = [];
-      const lengthBatch = lengthDiagnostics.get(document.uri.toString());
+      const compilerBatch = compilerFixDiagnostics.get(document.uri.toString());
       // VS Code may reconstruct the incoming diagnostics, so use the collection's own objects.
       for (const diagnostic of diagnostics.get(document.uri) ?? []) {
         const fix = fixable.get(diagnostic);
@@ -91,15 +92,28 @@ export function registerLint(lengthDiagnostics: Map<string, PublishDiagnosticsPa
       }
       for (const diagnostic of context.diagnostics) {
         const span = diagnostic.range;
-        if (lengthBatch && span.isSingleLine && span.intersection(range) &&
-          lengthBatch.diagnostics.some(reported => reported.message === diagnostic.message &&
+        if (compilerBatch?.version === document.version && span.intersection(range) &&
+          compilerBatch.diagnostics.some(reported => reported.message === diagnostic.message &&
             span.isEqual(new Range(reported.range.start.line, reported.range.start.character,
               reported.range.end.line, reported.range.end.character)))) {
-          const offset = lengthFixOffset(diagnostic, document.getText(span),
-            document.lineAt(span.end.line).text.slice(span.end.character), document.version, lengthBatch.version);
+          const source = document.getText(span);
+          const offset = span.isSingleLine ? lengthFixOffset(diagnostic, source,
+            document.lineAt(span.end.line).text.slice(span.end.character), document.version, compilerBatch.version) : undefined;
           if (offset !== undefined) {
             const start = document.positionAt(document.offsetAt(span.start) + offset);
             result.push(replacement("Replace .length with .len()", document, diagnostic, new Range(start, span.end), "len()"));
+          }
+          if (diagnostic.code === "non_exhaustive_match") {
+            const options = window.visibleTextEditors.find(editor => editor.document === document)?.options;
+            const indent = options?.insertSpaces === false ? "\t" :
+              " ".repeat(typeof options?.tabSize === "number" ? options.tabSize : 4);
+            const line = document.lineAt(span.start.line);
+            const fix = matchFix(diagnostic, source, document.getText(),
+              line.text.slice(0, line.firstNonWhitespaceCharacterIndex), indent, document.eol === EndOfLine.CRLF ? "\r\n" : "\n");
+            if (fix) {
+              const position = document.positionAt(document.offsetAt(span.start) + fix.offset);
+              result.push(replacement("Add missing match arms", document, diagnostic, new Range(position, position), fix.text));
+            }
           }
         }
         if (!diagnostic.message.includes("`.copy()` is retired") ||
@@ -131,7 +145,7 @@ export function registerLint(lengthDiagnostics: Map<string, PublishDiagnosticsPa
     workspace.onDidCloseTextDocument(document => {
       pending.get(document.uri.toString())?.abort();
       diagnostics.delete(document.uri);
-      lengthDiagnostics.delete(document.uri.toString());
+      compilerFixDiagnostics.delete(document.uri.toString());
     }),
     { dispose: () => pending.forEach(abort => abort.abort()) });
 }
