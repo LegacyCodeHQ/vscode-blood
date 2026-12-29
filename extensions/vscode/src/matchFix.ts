@@ -1,4 +1,4 @@
-import type { DiagnosticText } from "./lengthFix";
+import { type DiagnosticText, identifier, insertBeforeClosingBrace, typedHoles } from "./compilerFix";
 
 function missingVariants(diagnostic: DiagnosticText): string[] | undefined {
   if (diagnostic.source !== "blood" || diagnostic.code !== "non_exhaustive_match" ||
@@ -15,28 +15,16 @@ export function matchFix(diagnostic: DiagnosticText, source: string, document: s
   baseIndent: string, indent: string, eol: string): { offset: number; text: string } | undefined {
   const names = missingVariants(diagnostic);
   if (!names || !/^match\b/.test(source) || !source.endsWith("}")) return;
-  const holes = new Set(Array.from(document.matchAll(/\$[A-Za-z_]\w*/g), match => match[0]));
+  const hole = typedHoles(document);
   const arms = names.map(name => {
     // Blood's message spells bools and raw identifiers alike. Its wildcard hint
     // is valid for either, but must come after the existing cases.
-    const pattern = name === "true" || name === "false" ? "_" :
-      `.${/^[A-Z]/.test(name) ? name : "r#" + name} { .. }`;
-    let hole = `$handle_${name}`;
-    for (let suffix = 2; holes.has(hole); suffix++) hole = `$handle_${name}_${suffix}`;
-    holes.add(hole);
-    return `${pattern} => ${hole},`;
+    const pattern = name === "true" || name === "false" ? "_" : `.${identifier(name)} { .. }`;
+    return `${pattern} => ${hole("handle_" + name)},`;
   });
   // A bool spelling can also name a raw enum variant. Put the wildcard last
   // and emit it once to avoid making another inserted pattern unreachable.
   const wildcard = arms.find(arm => arm.startsWith("_"));
   const entries = wildcard ? [...arms.filter(arm => !arm.startsWith("_")), wildcard] : arms;
-  const lineStart = source.lastIndexOf("\n") + 1;
-  const close = source.length - 1;
-  const closingIndent = source.slice(lineStart, close);
-  const ownLine = lineStart > 0 && /^[ \t]*$/.test(closingIndent);
-  const bodyIndent = (ownLine ? closingIndent : baseIndent) + indent;
-  const body = entries.map(entry => bodyIndent + entry + eol).join("");
-  return ownLine
-    ? { offset: lineStart, text: body }
-    : { offset: close, text: eol + body + baseIndent };
+  return insertBeforeClosingBrace(source, entries, baseIndent, indent, eol);
 }

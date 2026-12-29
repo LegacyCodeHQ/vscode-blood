@@ -6,6 +6,7 @@ import {
 import type { PublishDiagnosticsParams } from "vscode-languageclient/node";
 import { lengthFixOffset } from "./lengthFix";
 import { matchFix } from "./matchFix";
+import { fieldFix } from "./fieldFix";
 import { bloodExecutable, bloodProject, runBlood } from "./toolchain";
 
 interface Finding {
@@ -103,16 +104,18 @@ export function registerLint(compilerFixDiagnostics: Map<string, PublishDiagnost
             const start = document.positionAt(document.offsetAt(span.start) + offset);
             result.push(replacement("Replace .length with .len()", document, diagnostic, new Range(start, span.end), "len()"));
           }
-          if (diagnostic.code === "non_exhaustive_match") {
+          const missingArms = diagnostic.code === "non_exhaustive_match";
+          if (missingArms || diagnostic.code === "missing_struct_field") {
             const options = window.visibleTextEditors.find(editor => editor.document === document)?.options;
             const indent = options?.insertSpaces === false ? "\t" :
               " ".repeat(typeof options?.tabSize === "number" ? options.tabSize : 4);
             const line = document.lineAt(span.start.line);
-            const fix = matchFix(diagnostic, source, document.getText(),
+            const fix = (missingArms ? matchFix : fieldFix)(diagnostic, source, document.getText(),
               line.text.slice(0, line.firstNonWhitespaceCharacterIndex), indent, document.eol === EndOfLine.CRLF ? "\r\n" : "\n");
             if (fix) {
               const position = document.positionAt(document.offsetAt(span.start) + fix.offset);
-              result.push(replacement("Add missing match arms", document, diagnostic, new Range(position, position), fix.text));
+              result.push(replacement(missingArms ? "Add missing match arms" : "Add missing field",
+                document, diagnostic, new Range(position, position), fix.text));
             }
           }
         }

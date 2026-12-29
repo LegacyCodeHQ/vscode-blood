@@ -7,6 +7,7 @@ import { registerDebugging } from "./debug";
 import { registerLint } from "./lint";
 import { isLengthDiagnostic } from "./lengthFix";
 import { isMatchDiagnostic } from "./matchFix";
+import { isFieldDiagnostic } from "./fieldFix";
 import { registerTesting } from "./testing";
 import { registerTasks } from "./tasks";
 import { bloodProject, saveBloodProject } from "./toolchain";
@@ -64,7 +65,7 @@ export async function activate(context: ExtensionContext): Promise<void> {
             const params = message.params as PublishDiagnosticsParams;
             const uri = Uri.parse(params.uri).toString();
             const diagnostics = params.diagnostics.filter(diagnostic =>
-              isLengthDiagnostic(diagnostic) || isMatchDiagnostic(diagnostic));
+              isLengthDiagnostic(diagnostic) || isMatchDiagnostic(diagnostic) || isFieldDiagnostic(diagnostic));
             if (params.version !== undefined && diagnostics.length) {
               compilerFixDiagnostics.set(uri, { ...params, diagnostics });
             } else {

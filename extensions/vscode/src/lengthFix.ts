@@ -1,8 +1,4 @@
-export interface DiagnosticText {
-  source?: string;
-  code?: unknown;
-  message: unknown;
-}
+import type { DiagnosticText } from "./compilerFix";
 
 export function isLengthDiagnostic(diagnostic: DiagnosticText): boolean {
   return diagnostic.source === "blood" && diagnostic.code === "unknown_field" &&

@@ -109,6 +109,31 @@ async function checkMissingMatchArms(document) {
   await replace(document, original.length, document.getText().length - original.length, '');
 }
 
+async function checkMissingFields(document) {
+  const original = document.getText();
+  const saved = readFileSync(document.uri.fsPath, 'utf8');
+  const extra = '\nstruct Required { age: u64, size: u64, tall: bool }\n'
+    + 'fn init_required() -> Required { .{ age: 1u64 } }\n';
+  await replace(document, original.length, 0, extra);
+  for (const field of ['size', 'tall']) {
+    const diagnostic = await until(() => vscode.languages.getDiagnostics(document.uri)
+      .find(d => d.code === 'missing_struct_field' && d.message.endsWith(`: ${field}`)),
+      `expected a diagnostic for the required field ${field}`);
+    const actions = await vscode.commands.executeCommand('vscode.executeCodeActionProvider',
+      document.uri, diagnostic.range, vscode.CodeActionKind.QuickFix.value);
+    const fix = actions.find(action => action.title === 'Add missing field');
+    assert(fix?.edit, 'compiler should offer to add the required field');
+    assert(await vscode.workspace.applyEdit(fix.edit));
+    assert(document.getText().includes(`${field}: $field_${field}`));
+  }
+  await until(() => {
+    const diagnostics = vscode.languages.getDiagnostics(document.uri);
+    return diagnostics.length === 2 && diagnostics.every(d => d.code === 'typed_hole');
+  }, 'both required fields should leave only typed holes');
+  assert.equal(readFileSync(document.uri.fsPath, 'utf8'), saved, 'the quick fix should leave the file unsaved');
+  await replace(document, original.length, document.getText().length - original.length, '');
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -135,7 +160,8 @@ exports.run = async function () {
   let verified = 'cross-file definition, hover, and live compiler diagnostics';
   if (await checkLengthQuickFix(main)) verified += ', plus the .length quick fix';
   await checkMissingMatchArms(main);
-  verified += ', plus the missing match arms quick fix';
+  await checkMissingFields(main);
+  verified += ', plus quick fixes for missing match arms and required fields';
   let note = '';
   if (!compilerOnly) {
     const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', main.uri,

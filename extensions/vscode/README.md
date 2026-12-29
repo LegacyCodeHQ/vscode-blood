@@ -66,6 +66,10 @@ When Blood names the uncovered cases in a non-exhaustive `match`, **Add
 missing match arms** can scaffold those cases. Replace the typed holes with
 the expression each arm should evaluate.
 
+**Add missing field** inserts a typed hole for the required field Blood
+reports in a braced struct or enum initializer. Use the Quick Fix again if
+Blood reports another required field.
+
 To upgrade a Blood project from 0.0.23, update its dependencies with Blood
 0.0.24, then preview source changes with
 `blood rewrite --to 0.0.24 --from 0.0.23`. See the
