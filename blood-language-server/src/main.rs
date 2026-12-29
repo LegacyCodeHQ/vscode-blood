@@ -449,6 +449,9 @@ fn rename(workspace: &Workspace, params: RenameParams, versioned: bool, compiler
     let rename = workspace.rename(&path, offset, &params.new_name)?;
     if rename.requires_compiler {
         let executable = compiler_executable.ok_or("This symbol kind requires the Blood compiler to validate the rename.")?;
+        if rename.requires_blood_0_0_26 && !supports_uppercase_shorthand_bindings(executable) {
+            return Err("Renaming an uppercase shorthand pattern binding requires Blood 0.0.26 or newer.");
+        }
         validate_rename(workspace, &path, &rename.edits, executable)?;
     }
     let mut by_file: HashMap<PathBuf, Vec<analysis::RenameEdit>> = HashMap::new();
@@ -487,6 +490,21 @@ fn rename(workspace: &Workspace, params: RenameParams, versioned: bool, compiler
         edit.changes = Some(changes);
     }
     Ok(edit)
+}
+
+fn supports_uppercase_shorthand_bindings(executable: &OsStr) -> bool {
+    let Ok(output) = Command::new(executable).arg("--version").output() else { return false };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(version) = std::str::from_utf8(&output.stdout) else { return false };
+    let mut words = version.split_whitespace();
+    if words.next() != Some("blood") {
+        return false;
+    }
+    let Some(version) = words.next() else { return false };
+    let parts: Vec<_> = version.split('.').map(str::parse::<u32>).collect();
+    matches!(parts.as_slice(), [Ok(major), Ok(minor), Ok(patch)] if (*major, *minor, *patch) >= (0, 0, 26))
 }
 
 static RENAME_VALIDATION_ID: AtomicU64 = AtomicU64::new(0);

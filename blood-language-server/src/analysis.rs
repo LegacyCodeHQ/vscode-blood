@@ -119,6 +119,7 @@ pub struct RenameEdit {
 pub struct RenameResult {
     pub edits: Vec<RenameEdit>,
     pub requires_compiler: bool,
+    pub requires_blood_0_0_26: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -399,6 +400,9 @@ impl Workspace {
                 Some((RenameStyle::Lower, true, true))
             }
             "parameter" | "closure_parameter" | "loop_state" => Some((RenameStyle::Lower, false, false)),
+            "let_statement" if shorthand_destructuring_binding(binding, owner) => {
+                Some((RenameStyle::Lower, true, false))
+            }
             "let_statement" => owner.child_by_field_name("pattern")
                 .and_then(dotted_names).is_some_and(|names| names == [binding])
                 .then_some((RenameStyle::Lower, false, false)),
@@ -460,7 +464,7 @@ impl Workspace {
         }
         let selected_document = self.document(path).expect("indexed selection");
         if selected_document.text[selection.start..selection.end] == *new_name {
-            return Ok(RenameResult { edits: vec![], requires_compiler: false });
+            return Ok(RenameResult { edits: vec![], requires_compiler: false, requires_blood_0_0_26: false });
         }
 
         for document in self.documents.values() {
@@ -489,6 +493,10 @@ impl Workspace {
         }
         let declarations = self.declarations();
         let function = declarations.iter().find(|item| item.target == declaration && item.kind == Kind::Function);
+        let home = self.document(&declaration.path).expect("indexed declaration");
+        let binding = name_at(home, declaration.start).expect("verified declaration");
+        let requires_blood_0_0_26 = home.text_of(binding).starts_with(|c: char| c.is_ascii_uppercase())
+            && binding_owner(binding).is_some_and(|owner| shorthand_destructuring_binding(binding, owner));
         for edit in &affected {
             let document = self.document(&edit.path).expect("indexed rename location");
             let node = name_at(document, edit.start).ok_or("Could not verify a rename location.")?;
@@ -499,9 +507,7 @@ impl Workspace {
                 continue;
             }
             let resolved_here = self.resolve(&declarations, &edit.path, document, node);
-            let shorthand = node.parent().is_some_and(|parent| {
-                parent.kind() == "field_initializer" && parent.child_by_field_name("value").is_none()
-            });
+            let shorthand = shorthand_field(node).is_some();
             let unsafe_role = node.parent().is_some_and(|parent| {
                 matches!(parent.kind(), "argument" | "type_segment")
                     || parent.kind() == "field_initializer" && !shorthand
@@ -529,9 +535,7 @@ impl Workspace {
         let edits: Vec<RenameEdit> = affected.into_iter().map(|edit| {
             let document = self.document(&edit.path).expect("indexed rename location");
             let node = name_at(document, edit.start).expect("verified rename location");
-            let shorthand = node.parent().is_some_and(|parent| {
-                parent.kind() == "field_initializer" && parent.child_by_field_name("value").is_none()
-            });
+            let shorthand = shorthand_field(node).is_some();
             let replacement = if shorthand {
                 let old_name = strip_raw(document.text_of(node));
                 if field.is_some() {
@@ -545,7 +549,7 @@ impl Workspace {
             RenameEdit { target: edit, replacement }
         }).collect();
         let requires_compiler = requires_compiler || edits.iter().any(|edit| edit.replacement != new_name);
-        Ok(RenameResult { edits, requires_compiler })
+        Ok(RenameResult { edits, requires_compiler, requires_blood_0_0_26 })
     }
 
     pub fn validation_root(&self, path: &Path) -> Option<&Path> {
@@ -988,6 +992,23 @@ fn qualified_names(node: Node) -> Vec<Node> {
 
 fn has_operator(node: Node, operator: &str) -> bool {
     node.kind() == "binary_expr" && node.children(&mut node.walk()).any(|child| child.kind() == operator)
+}
+
+fn shorthand_field(node: Node) -> Option<Node> {
+    node.parent().filter(|field| {
+        field.kind() == "field_initializer"
+            && field.child_by_field_name("name") == Some(node)
+            && field.child_by_field_name("value").is_none()
+    })
+}
+
+/// Limit rename to a shorthand field directly in a let pattern. Alternate
+/// patterns can share bindings across branches and need their own edit plan.
+fn shorthand_destructuring_binding(binding: Node, owner: Node) -> bool {
+    owner.kind() == "let_statement"
+        && shorthand_field(binding).and_then(|field| field.parent()).is_some_and(|pattern| {
+            pattern.kind() == "construct_expr" && owner.child_by_field_name("pattern") == Some(pattern)
+        })
 }
 
 /// The grammar uses expression nodes for patterns. Field roles distinguish constructors from bindings.
@@ -1476,6 +1497,33 @@ mod tests {
         assert!(workspace.rename(path, offset, "x").is_ok());
         assert!(workspace.rename(path, offset, "f").is_err());
         assert!(workspace.rename(path, offset, "if").is_err());
+    }
+
+    #[test]
+    fn renames_a_local_bound_by_shorthand_destructuring() {
+        let path = Path::new("main.blood");
+        let (workspace, offset) = marked(&[("main.blood",
+            "struct Record { value: u64 }\nfn read(record: Record) -> u64 {\n    let Record { value } = record\n    val|ue\n}\n")], "main.blood");
+        assert!(workspace.prepare_rename(path, offset).is_some());
+        let rename = workspace.rename(path, offset, "amount").unwrap();
+        assert!(rename.requires_compiler);
+        assert!(!rename.requires_blood_0_0_26);
+        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        assert_eq!(renamed,
+            "struct Record { value: u64 }\nfn read(record: Record) -> u64 {\n    let Record { value: amount } = record\n    amount\n}\n");
+    }
+
+    #[test]
+    fn renames_a_variant_shorthand_local_without_touching_the_shadowed_constant() {
+        let path = Path::new("main.blood");
+        let (workspace, offset) = marked(&[("main.blood",
+            "const LIMIT: u64 = 42u64\nenum Wrapped { Item { LIMIT: u64 } }\nfn read(item: Wrapped) -> u64 {\n    let assert Wrapped.Item { LI|MIT } = item\n    LIMIT\n}\nfn limit() -> u64 { LIMIT }\n")], "main.blood");
+        let rename = workspace.rename(path, offset, "amount").unwrap();
+        assert!(rename.requires_compiler);
+        assert!(rename.requires_blood_0_0_26);
+        let renamed = workspace.documents_with_edits(&rename.edits).pop().unwrap().1;
+        assert_eq!(renamed,
+            "const LIMIT: u64 = 42u64\nenum Wrapped { Item { LIMIT: u64 } }\nfn read(item: Wrapped) -> u64 {\n    let assert Wrapped.Item { LIMIT: amount } = item\n    amount\n}\nfn limit() -> u64 { LIMIT }\n");
     }
 
     #[test]
