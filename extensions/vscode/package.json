@@ -86,6 +86,9 @@
       { "command": "blood.saveProject", "title": "Blood: Save Project", "enablement": "editorLangId == blood" },
       { "command": "blood.runProject", "title": "Blood: Run Project", "enablement": "editorLangId == blood" }
     ],
+    "configurationDefaults": {
+      "[blood]": { "editor.formatOnType": true }
+    },
     "configuration": {
       "title": "Blood",
       "properties": {

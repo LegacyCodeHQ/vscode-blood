@@ -4,6 +4,7 @@ import { HoverRequest, LanguageClient, Message, PublishDiagnosticsNotification, 
 import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
 import { registerDebugging } from "./debug";
+import { registerIndentation } from "./indentation";
 import { registerLint } from "./lint";
 import { registerManifestEditing } from "./manifestEditing";
 import { isLengthDiagnostic } from "./lengthFix";
@@ -39,7 +40,8 @@ export async function activate(context: ExtensionContext): Promise<void> {
   const packages = registerPackageSource();
   context.subscriptions.push(standardLibrary.provider, packages.provider);
   const librarySchemes = new Set([STANDARD_LIBRARY_SCHEME, PACKAGE_SOURCE_SCHEME]);
-  context.subscriptions.push(registerTesting(), registerLint(compilerFixDiagnostics), registerManifestEditing(), registerDebugging(), registerTasks(),
+  context.subscriptions.push(registerTesting(), registerLint(compilerFixDiagnostics), registerManifestEditing(),
+    registerDebugging(), registerIndentation(), registerTasks(),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
       const root = active && await bloodProject(active.uri);

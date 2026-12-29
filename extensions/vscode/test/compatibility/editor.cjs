@@ -50,10 +50,7 @@ async function checkIndentation(root) {
   await vscode.commands.executeCommand('type', { text: 'let n = 1' });
   await vscode.commands.executeCommand('type', { text: '\n' });
   await vscode.commands.executeCommand('type', { text: '}' });
-  const outdentedOnType = document.lineAt(2).text === '}';
-  await vscode.commands.executeCommand('editor.action.reindentlines');
-  assert.equal(document.lineAt(2).text, '}', 'Reindent Lines should align the closing brace');
-  return outdentedOnType;
+  await until(() => document.lineAt(2).text === '}', 'typing a closing brace should align it with the opener');
 }
 
 async function checkLengthQuickFix(document) {
@@ -265,7 +262,6 @@ exports.run = async function () {
   verified += ', plus package manifest completion and hover';
   await checkDependencyTasks(root);
   verified += ', plus dependency repair tasks';
-  let note = '';
   if (!compilerOnly) {
     await checkEffectRows(main);
     verified += ', plus needs and fails quick fixes';
@@ -311,11 +307,11 @@ exports.run = async function () {
     assert(completion.items.some(item => (item.label.label || item.label) === 'answer'));
     const after = await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens', main.uri);
     assert(after.data.length > 0);
-    const outdentedOnType = await checkIndentation(root);
-    verified += ', plus references, completion with trait documentation, semantic tokens, inlay hints, signature help, type definitions, implementations, shorthand rename, and block reindentation';
-    if (!outdentedOnType) note = ' The typed closing brace required Reindent Lines.';
+    verified += ', plus references, completion with trait documentation, semantic tokens, inlay hints, signature help, type definitions, implementations, and shorthand rename';
   }
+  await checkIndentation(root);
+  verified += ', plus automatic closing-brace indentation';
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';
   writeFileSync(process.env.BLOOD_COMPAT_EDITOR_RESULT,
-    `VS Code ${vscode.version}: ${backend} passed ${verified}.${note}\n`);
+    `VS Code ${vscode.version}: ${backend} passed ${verified}.\n`);
 };

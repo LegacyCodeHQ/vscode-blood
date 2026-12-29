@@ -134,6 +134,8 @@ and starts the active project's entry point in a terminal.
 
 Blood snippets are available from **Insert Snippet** or completion for
 namespaces, functions, tests, types, services, and match expressions.
+With **Editor: Format On Type** enabled for Blood, typing a closing brace
+at the start of a line aligns it with its opening line.
 
 ## Development
 
