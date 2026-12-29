@@ -54,6 +54,10 @@ compiler on saved sources. Select **Replay Blood failure** to rerun a failed
 case when Blood returned a replay token. Set `blood.compiler.path` if Blood
 is installed somewhere outside PATH.
 
+Use **Run Blood tests with seed** to reproduce a test with a specific integer
+seed. **Fuzz Blood tests** searches eligible tape-based tests with a candidate
+count or a time budget such as `30s` per test.
+
 ## Lint and quick fixes
 
 Run **Blood: Lint Current File** to see lint findings in Problems, or enable
