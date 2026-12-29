@@ -1,9 +1,11 @@
-import { ProgressLocation, commands, window, workspace, type ExtensionContext } from "vscode";
-import { LanguageClient, type LanguageClientOptions, type ServerOptions } from "vscode-languageclient/node";
+import { ProgressLocation, Uri, commands, window, workspace, type ExtensionContext } from "vscode";
+import { LanguageClient, Message, PublishDiagnosticsNotification, type LanguageClientOptions,
+  type PublishDiagnosticsParams, type ServerOptions } from "vscode-languageclient/node";
 import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
 import { registerDebugging } from "./debug";
 import { registerLint } from "./lint";
+import { isLengthDiagnostic } from "./lengthFix";
 import { registerTesting } from "./testing";
 import { registerTasks } from "./tasks";
 import { bloodProject, saveBloodProject } from "./toolchain";
@@ -27,7 +29,8 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 }
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  context.subscriptions.push(registerTesting(), registerLint(), registerDebugging(), registerTasks(),
+  const lengthDiagnostics = new Map<string, PublishDiagnosticsParams>();
+  context.subscriptions.push(registerTesting(), registerLint(lengthDiagnostics), registerDebugging(), registerTasks(),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
       const root = active && await bloodProject(active.uri);
@@ -51,6 +54,25 @@ export async function activate(context: ExtensionContext): Promise<void> {
   }
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ language: "blood" }],
+    connectionOptions: {
+      messageStrategy: {
+        handleMessage(message, next) {
+          // The language client drops the LSP notification's document version
+          // when it converts published diagnostics to editor diagnostics.
+          if (Message.isNotification(message) && message.method === PublishDiagnosticsNotification.method) {
+            const params = message.params as PublishDiagnosticsParams;
+            const uri = Uri.parse(params.uri).toString();
+            const diagnostics = params.diagnostics.filter(isLengthDiagnostic);
+            if (params.version !== undefined && diagnostics.length) {
+              lengthDiagnostics.set(uri, { ...params, diagnostics });
+            } else {
+              lengthDiagnostics.delete(uri);
+            }
+          }
+          return next(message);
+        },
+      },
+    },
   };
   client = new LanguageClient("blood", "Blood Language Server", serverOptions, clientOptions);
   context.subscriptions.push(client);

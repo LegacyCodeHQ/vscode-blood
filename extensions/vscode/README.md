@@ -58,7 +58,9 @@ is installed somewhere outside PATH.
 
 Run **Blood: Lint Current File** to see lint findings in Problems, or enable
 `blood.lint.onSave`. Use the editor's Quick Fix menu to remove redundant
-clones or replace retired `.copy()` calls.
+clones or replace retired `.copy()` calls. When Blood reports an unknown
+`.length` field and suggests `.len()`, the Quick Fix menu can apply that edit
+to the current buffer.
 
 To upgrade a Blood project from 0.0.23, update its dependencies with Blood
 0.0.24, then preview source changes with

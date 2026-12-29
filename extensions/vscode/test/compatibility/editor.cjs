@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { realpathSync, writeFileSync } = require('node:fs');
+const { readFileSync, realpathSync, writeFileSync } = require('node:fs');
 const vscode = require('vscode');
 
 async function until(find, message) {
@@ -52,6 +52,39 @@ async function checkIndentation(root) {
   return outdentedOnType;
 }
 
+async function checkLengthQuickFix(document) {
+  const title = 'Replace .length with .len()';
+  const original = document.getText();
+  const saved = readFileSync(document.uri.fsPath, 'utf8');
+  const extra = '\nstruct Sized { length: u64 }\n'
+    + 'fn actual_length(record: Sized) -> u64 { record.length }\n'
+    + 'fn length_probe(text: str) -> u64 { text.length }\n';
+  await replace(document, original.length, 0, extra);
+  const diagnostic = await until(() => vscode.languages.getDiagnostics(document.uri)
+    .find(d => d.code === 'unknown_field' && d.message.includes('`length`')), 'expected a length diagnostic');
+  const actionsAt = async (text) => {
+    const start = at(document, text, text.indexOf('.') + 1);
+    const actions = await vscode.commands.executeCommand('vscode.executeCodeActionProvider',
+      document.uri, new vscode.Range(start, start), vscode.CodeActionKind.QuickFix.value);
+    return actions.find(action => action.title === title);
+  };
+  assert.equal(await actionsAt('record.length'), undefined, 'a real length field should have no quick fix');
+  const hasHint = diagnostic.message.includes('call `.len()` to get the length');
+  const fix = await actionsAt('text.length');
+  if (hasHint) {
+    assert(fix?.edit, 'compiler hint should offer the .len() quick fix');
+    assert(await vscode.workspace.applyEdit(fix.edit));
+    assert(document.getText().includes('text.len()'));
+    await until(() => !vscode.languages.getDiagnostics(document.uri).some(d => d.code === 'unknown_field'),
+      'the quick fix should clear the compiler diagnostic');
+  } else {
+    assert.equal(fix, undefined, 'a compiler without the hint should offer no quick fix');
+  }
+  assert.equal(readFileSync(document.uri.fsPath, 'utf8'), saved, 'the quick fix should leave the file unsaved');
+  await replace(document, original.length, document.getText().length - original.length, '');
+  return hasHint;
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -76,6 +109,7 @@ exports.run = async function () {
   await until(() => !vscode.languages.getDiagnostics(answer.uri).some(d => d.severity === vscode.DiagnosticSeverity.Error),
     'compiler diagnostic did not clear');
   let verified = 'cross-file definition, hover, and live compiler diagnostics';
+  if (await checkLengthQuickFix(main)) verified += ', plus the .length quick fix';
   let note = '';
   if (!compilerOnly) {
     const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', main.uri,
