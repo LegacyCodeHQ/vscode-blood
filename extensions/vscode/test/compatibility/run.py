@@ -7,6 +7,7 @@ from pathlib import Path
 from queue import Queue
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 
@@ -182,6 +183,7 @@ def test_editor(args, root, extension, mode, environment):
     (settings / "settings.json").write_text(json.dumps({
         "blood.server.backend": mode,
         "blood.server.path": str(args.blood if mode == "compiler" else args.server),
+        "editor.autoIndent": "full",
         "files.autoSave": "off",
     }))
     result = root / f"{mode}-editor-result.txt"
@@ -218,8 +220,11 @@ def main():
     for name in paths:
         setattr(args, name, getattr(args, name).resolve(strict=True))
 
-    with TemporaryDirectory(prefix="blood-compat-") as temp:
-        root = Path(temp)
+    # VS Code appends a Unix socket name to its profile dir. macOS's default
+    # TMPDIR can make the resulting path exceed the socket length limit.
+    temp_parent = "/tmp" if sys.platform == "darwin" and not args.protocol_only else None
+    with TemporaryDirectory(prefix="blood-compat-", dir=temp_parent) as temp:
+        root = Path(temp).resolve()
         environment = {
             **os.environ,
             "BLOOD_CACHE_DIR": str(root / "cache"),
