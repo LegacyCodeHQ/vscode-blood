@@ -99,12 +99,15 @@ async function checkMissingMatchArms(document) {
   assert(fix?.edit, 'compiler should offer to add the missing match arms');
   assert(await vscode.workspace.applyEdit(fix.edit));
   assert(document.getText().includes('.Yes => 1u64 // keep'));
-  await until(() => {
-    const diagnostics = vscode.languages.getDiagnostics(document.uri);
-    return diagnostics.length === 2 && diagnostics.every(d => d.code === 'typed_hole')
-      && diagnostics.some(d => d.message.includes('$handle_No'))
-      && diagnostics.some(d => d.message.includes('$handle_Pair'));
-  }, 'the new arms should leave only typed holes');
+  for (const hole of ['$handle_No', '$handle_Pair']) {
+    await until(() => {
+      const diagnostics = vscode.languages.getDiagnostics(document.uri);
+      return diagnostics.every(d => d.code === 'typed_hole') && diagnostics.some(d => d.message.includes(hole));
+    }, `the new arm should have a typed hole for ${hole}`);
+    await replace(document, document.getText().indexOf(hole), hole.length, '2u64');
+  }
+  await until(() => !vscode.languages.getDiagnostics(document.uri).some(d => d.severity === vscode.DiagnosticSeverity.Error),
+    'filling in the new arms should clear the compiler errors');
   assert.equal(readFileSync(document.uri.fsPath, 'utf8'), saved, 'the quick fix should leave the file unsaved');
   await replace(document, original.length, document.getText().length - original.length, '');
 }
@@ -124,14 +127,46 @@ async function checkMissingFields(document) {
     const fix = actions.find(action => action.title === 'Add missing field');
     assert(fix?.edit, 'compiler should offer to add the required field');
     assert(await vscode.workspace.applyEdit(fix.edit));
-    assert(document.getText().includes(`${field}: $field_${field}`));
+    const hole = `$field_${field}`;
+    assert(document.getText().includes(`${field}: ${hole}`));
   }
-  await until(() => {
-    const diagnostics = vscode.languages.getDiagnostics(document.uri);
-    return diagnostics.length === 2 && diagnostics.every(d => d.code === 'typed_hole');
-  }, 'both required fields should leave only typed holes');
+  for (const [hole, value] of [['$field_size', '2u64'], ['$field_tall', 'true']]) {
+    await until(() => vscode.languages.getDiagnostics(document.uri)
+      .some(d => d.code === 'typed_hole' && d.message.includes(hole)),
+      `expected a typed hole for ${hole}`);
+    await replace(document, document.getText().indexOf(hole), hole.length, value);
+  }
+  await until(() => !vscode.languages.getDiagnostics(document.uri).some(d => d.severity === vscode.DiagnosticSeverity.Error),
+    'filling in both fields should clear the compiler errors');
   assert.equal(readFileSync(document.uri.fsPath, 'utf8'), saved, 'the quick fix should leave the file unsaved');
   await replace(document, original.length, document.getText().length - original.length, '');
+}
+
+async function checkEffectRows(document) {
+  const original = document.getText();
+  for (const [extra, code, row] of [
+    ['\nstruct EffectError {}\nstruct OtherError {}\n'
+      + 'fn raise_effect() fails { EffectError } { fail EffectError {} }\n'
+      + 'fn effect_helper() fails { OtherError } { raise_effect()? }\n',
+      'unhandled_failure', 'fails { compat.EffectError }'],
+    ['\nservice EffectStore { fn read() -> u64 }\n'
+      + 'fn effect_helper() -> u64 { EffectStore.read() }\n',
+      'service_wiring', 'needs { compat.EffectStore }'],
+  ]) {
+    await replace(document, original.length, 0, extra);
+    const diagnostic = await until(() => vscode.languages.getDiagnostics(document.uri)
+      .find(d => d.code === code), `expected a diagnostic for ${row}`);
+    const actions = await vscode.commands.executeCommand('vscode.executeCodeActionProvider',
+      document.uri, diagnostic.range, vscode.CodeActionKind.QuickFix.value);
+    const fix = actions.find(action => action.title === `Add ${row} to function`);
+    assert(fix?.edit, `compiler should offer to add ${row}`);
+    assert(await vscode.workspace.applyEdit(fix.edit));
+    assert(document.getText().includes(row.startsWith('fails')
+      ? 'fails { OtherError, compat.EffectError }' : row));
+    await until(() => !vscode.languages.getDiagnostics(document.uri)
+      .some(d => d.severity === vscode.DiagnosticSeverity.Error), `adding ${row} should clear the compiler error`);
+    await replace(document, original.length, document.getText().length - original.length, '');
+  }
 }
 
 exports.run = async function () {
@@ -164,6 +199,8 @@ exports.run = async function () {
   verified += ', plus quick fixes for missing match arms and required fields';
   let note = '';
   if (!compilerOnly) {
+    await checkEffectRows(main);
+    verified += ', plus needs and fails quick fixes';
     const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', main.uri,
       new vscode.Range(new vscode.Position(0, 0), main.lineAt(main.lineCount - 1).range.end));
     assert(hints?.some(hint => hint.label === ': Config'), 'inferred Config hint missing');

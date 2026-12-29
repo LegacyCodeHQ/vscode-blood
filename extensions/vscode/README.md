@@ -67,8 +67,12 @@ missing match arms** can scaffold those cases. Replace the typed holes with
 the expression each arm should evaluate.
 
 **Add missing field** inserts a typed hole for the required field Blood
-reports in a braced struct or enum initializer. Use the Quick Fix again if
-Blood reports another required field.
+reports in a braced struct or enum initializer. Fill the hole and use the
+Quick Fix again if Blood reports another required field.
+
+With the standalone server and a Blood compiler configured, the Quick Fix
+menu can add a missing `needs` or `fails` entry to an ordinary top-level
+function. This propagates the requirement or failure to its callers.
 
 To upgrade a Blood project from 0.0.23, update its dependencies with Blood
 0.0.24, then preview source changes with

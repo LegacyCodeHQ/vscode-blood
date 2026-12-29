@@ -2,6 +2,7 @@
 
 mod analysis;
 mod compiler;
+mod effect_fix;
 mod folding;
 mod grammar;
 mod semantic;
@@ -18,10 +19,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, GotoImplementation, GotoTypeDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
+    CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, GotoImplementation, GotoTypeDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
     SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
+    CodeActionKind, CodeActionOptions, CodeActionParams, CodeActionProviderCapability, DidCloseTextDocumentParams,
     CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionOptions, CompletionOptionsCompletionItem, CompletionParams, CompletionResponse, DocumentHighlight, Documentation, ImplementationProviderCapability,
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     ParameterInformation, ParameterLabel, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
@@ -87,6 +89,10 @@ pub fn capabilities() -> ServerCapabilities {
         workspace_symbol_provider: Some(OneOf::Left(true)),
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
+        code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+            ..CodeActionOptions::default()
+        })),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![".".to_string()]),
             completion_item: Some(CompletionOptionsCompletionItem { label_details_support: Some(true) }),
@@ -186,6 +192,18 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 if connection.handle_shutdown(&request)? {
                     return Ok(());
                 }
+                if request.method == CodeActionRequest::METHOD {
+                    let actions = serde_json::from_value::<CodeActionParams>(request.params).ok()
+                        .filter(|_| versioned_edits)
+                        .and_then(|params| {
+                            let uri = &params.text_document.uri;
+                            let batch = compiler.as_ref()?.effect_diagnostics(uri)?;
+                            let document = workspace.document(&path_of(uri)?)?;
+                            Some(effect_fix::actions(document, batch, params))
+                        }).unwrap_or_default();
+                    connection.sender.send(Response::new_ok(request.id, actions).into())?;
+                    continue;
+                }
                 let navigation = matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD);
                 if !navigation {
                     let response = handle_request(&workspace, &colors, request, versioned_edits, compiler_executable.as_deref());
@@ -214,7 +232,12 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                     DidOpenTextDocument::METHOD | DidChangeTextDocument::METHOD |
                     DidSaveTextDocument::METHOD | DidCloseTextDocument::METHOD)
                 {
-                    if let Some(compiler) = &compiler {
+                    if let Some(compiler) = &mut compiler {
+                        if notification.method == DidCloseTextDocument::METHOD
+                            && let Ok(params) = serde_json::from_value::<DidCloseTextDocumentParams>(notification.params.clone())
+                        {
+                            compiler.close_document(&params.text_document.uri);
+                        }
                         let _ = compiler.send(notification.clone());
                     }
                 }

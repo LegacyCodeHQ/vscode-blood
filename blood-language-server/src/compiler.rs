@@ -17,6 +17,7 @@ pub struct Compiler {
     outgoing: Sender<Message>,
     incoming: Receiver<Message>,
     diagnostic_uris: HashSet<Uri>,
+    effect_diagnostics: HashMap<Uri, PublishDiagnosticsParams>,
     navigation: HashMap<RequestId, PendingNavigation>,
     next_request: u64,
 }
@@ -51,7 +52,7 @@ impl Compiler {
         });
 
         let compiler = Self {
-            child, outgoing, incoming, diagnostic_uris: HashSet::new(),
+            child, outgoing, incoming, diagnostic_uris: HashSet::new(), effect_diagnostics: HashMap::new(),
             navigation: HashMap::new(), next_request: 0,
         };
         // Ask for UTF-16 to match the positions our standalone server sends to the editor.
@@ -127,7 +128,25 @@ impl Compiler {
         } else {
             self.diagnostic_uris.insert(params.uri.clone());
         }
+        let effects: Vec<_> = params.diagnostics.iter()
+            .filter(|diagnostic| crate::effect_fix::effect_diagnostic(diagnostic).is_some())
+            .cloned().collect();
+        if params.version.is_some() && !effects.is_empty() {
+            self.effect_diagnostics.insert(params.uri.clone(), PublishDiagnosticsParams::new(
+                params.uri.clone(), effects, params.version,
+            ));
+        } else {
+            self.effect_diagnostics.remove(&params.uri);
+        }
         Some(Notification::new(PublishDiagnostics::METHOD.into(), params))
+    }
+
+    pub fn effect_diagnostics(&self, uri: &Uri) -> Option<&PublishDiagnosticsParams> {
+        self.effect_diagnostics.get(uri)
+    }
+
+    pub fn close_document(&mut self, uri: &Uri) {
+        self.effect_diagnostics.remove(uri);
     }
 
     pub fn clear_diagnostics(&mut self) -> impl Iterator<Item = Notification> + '_ {
