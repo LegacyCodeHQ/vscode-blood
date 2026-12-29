@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { writeFileSync } = require('node:fs');
+const { realpathSync, writeFileSync } = require('node:fs');
 const vscode = require('vscode');
 
 async function until(find, message) {
@@ -17,6 +17,41 @@ async function replace(document, start, length, content) {
   assert(await vscode.workspace.applyEdit(edit));
 }
 
+function at(document, text, offset = 0) {
+  const start = document.getText().indexOf(text);
+  assert(start >= 0, `missing fixture text: ${text}`);
+  return document.positionAt(start + offset);
+}
+
+function landsOn(locations, document, text) {
+  const position = at(document, text);
+  return locations?.some(location => {
+    const uri = location.targetUri || location.uri;
+    const range = location.targetSelectionRange || location.range;
+    return realpathSync(uri.fsPath) === realpathSync(document.uri.fsPath) && range.contains(position);
+  });
+}
+
+async function checkIndentation(root) {
+  const uri = vscode.Uri.joinPath(root, 'indent-smoke.blood');
+  writeFileSync(uri.fsPath, 'fn smoke() {');
+  const document = await vscode.workspace.openTextDocument(uri);
+  const editor = await vscode.window.showTextDocument(document);
+  await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
+  editor.options = { insertSpaces: true, tabSize: 4 };
+  const end = document.lineAt(0).range.end;
+  editor.selection = new vscode.Selection(end, end);
+  await vscode.commands.executeCommand('type', { text: '\n' });
+  assert.deepEqual(editor.selection.active, new vscode.Position(1, 4), 'opening brace should indent');
+  await vscode.commands.executeCommand('type', { text: 'let n = 1' });
+  await vscode.commands.executeCommand('type', { text: '\n' });
+  await vscode.commands.executeCommand('type', { text: '}' });
+  const outdentedOnType = document.lineAt(2).text === '}';
+  await vscode.commands.executeCommand('editor.action.reindentlines');
+  assert.equal(document.lineAt(2).text, '}', 'Reindent Lines should align the closing brace');
+  return outdentedOnType;
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -29,7 +64,7 @@ exports.run = async function () {
   const pos = main.positionAt(use + 2);
   await until(async () => {
     const definitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', main.uri, pos);
-    return definitions.some(definition => (definition.uri || definition.targetUri).fsPath === answer.uri.fsPath);
+    return landsOn(definitions, answer, 'answer()');
   }, 'cross-file definition did not resolve');
   const hover = await vscode.commands.executeCommand('vscode.executeHoverProvider', main.uri, pos);
   assert(hover.some(item => item.contents.some(content => (content.value || content).includes('answer'))));
@@ -41,7 +76,32 @@ exports.run = async function () {
   await until(() => !vscode.languages.getDiagnostics(answer.uri).some(d => d.severity === vscode.DiagnosticSeverity.Error),
     'compiler diagnostic did not clear');
   let verified = 'cross-file definition, hover, and live compiler diagnostics';
+  let note = '';
   if (!compilerOnly) {
+    const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', main.uri,
+      new vscode.Range(new vscode.Position(0, 0), main.lineAt(main.lineCount - 1).range.end));
+    assert(hints?.some(hint => hint.label === ': Config'), 'inferred Config hint missing');
+    const signature = await vscode.commands.executeCommand('vscode.executeSignatureHelpProvider',
+      main.uri, at(main, 'make_config()', 'make_config('.length));
+    assert(signature?.signatures.some(item => item.label.includes('make_config()')), 'signature help missing');
+    const type = await vscode.commands.executeCommand('vscode.executeTypeDefinitionProvider',
+      main.uri, at(main, 'config.value', 2));
+    assert(landsOn(type, answer, 'Config {'), 'Config type definition missing');
+    const implementations = await vscode.commands.executeCommand('vscode.executeImplementationProvider',
+      answer.uri, at(answer, 'Describe {', 2));
+    assert(landsOn(implementations, answer, 'Config {\n    fn describe'), 'Describe implementation missing');
+
+    for (const [document, position, name, expected] of [
+      [main, at(main, 'config.value', 'config.'.length), 'amount', 'amount: value'],
+      [answer, at(answer, 'wrap_config(value', 'wrap_config('.length), 'input', 'value: input'],
+    ]) {
+      const edit = await vscode.commands.executeCommand('vscode.executeDocumentRenameProvider',
+        document.uri, position, name);
+      assert(edit?.entries().some(([uri, edits]) =>
+        realpathSync(uri.fsPath) === realpathSync(answer.uri.fsPath)
+          && edits.some(change => change.newText === expected)), `rename did not produce ${expected}`);
+    }
+
     const references = await vscode.commands.executeCommand('vscode.executeReferenceProvider', main.uri, pos);
     assert(references.some(reference => reference.uri.fsPath === answer.uri.fsPath));
     const before = await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens', main.uri);
@@ -52,9 +112,11 @@ exports.run = async function () {
     assert(completion.items.some(item => (item.label.label || item.label) === 'answer'));
     const after = await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens', main.uri);
     assert(after.data.length > 0);
-    verified += ', plus editor references, completion, and semantic tokens';
+    const outdentedOnType = await checkIndentation(root);
+    verified += ', plus references, completion, semantic tokens, inlay hints, signature help, type definitions, implementations, shorthand rename, and block reindentation';
+    if (!outdentedOnType) note = ' The typed closing brace required Reindent Lines.';
   }
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';
   writeFileSync(process.env.BLOOD_COMPAT_EDITOR_RESULT,
-    `VS Code ${vscode.version}: ${backend} passed ${verified}.\n`);
+    `VS Code ${vscode.version}: ${backend} passed ${verified}.${note}\n`);
 };
