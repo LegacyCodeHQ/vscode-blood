@@ -204,6 +204,22 @@ async function checkPackageDefinition(document) {
   await replace(document, original.length, document.getText().length - original.length, '');
 }
 
+async function checkManifestEditing(root) {
+  const manifest = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'package.blood'));
+  const position = at(manifest, 'version:', 2);
+  const hovers = await vscode.commands.executeCommand('vscode.executeHoverProvider', manifest.uri, position);
+  assert(hovers.some(hover => hover.contents.some(content => content.value.includes('SemVer format'))));
+  const original = manifest.getText();
+  const close = original.lastIndexOf('}');
+  await replace(manifest, close, 0, '    \n');
+  const completions = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',
+    manifest.uri, manifest.positionAt(close + 4));
+  const fields = completions.items.filter(item => item.kind === vscode.CompletionItemKind.Field);
+  assert(fields.some(item => item.label === 'test_deps' && item.insertText === 'test_deps: '));
+  assert(!fields.some(item => item.label === 'version'), 'existing manifest keys should be omitted');
+  await replace(manifest, close, '    \n'.length, '');
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -235,6 +251,8 @@ exports.run = async function () {
   await checkStandardLibraryDefinition(main);
   await checkPackageDefinition(main);
   verified += ', plus read-only standard library and fetched package definitions';
+  await checkManifestEditing(root);
+  verified += ', plus package manifest completion and hover';
   let note = '';
   if (!compilerOnly) {
     await checkEffectRows(main);

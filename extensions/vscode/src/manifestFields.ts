@@ -1,0 +1,137 @@
+// Field names follow the tagged compiler's workspace/manifest/parse.blood schema.
+export const manifestFields: Record<string, Record<string, string>> = {
+  Package: {
+    name: "Package name used to resolve dependencies and command targets.",
+    trust: "Package trust claim, vouched for by the root workspace.",
+    version: "Package version in SemVer format.",
+    src: "Package-relative source directory.",
+    entry: "Default qualified entry function for `blood run`.",
+    caps: "Capabilities available to the package. An empty list declares a pure capability ceiling.",
+    test_caps: "Additional capabilities available to the package's tests.",
+    ffi: "Native source, include, and linker configuration.",
+    windows: "Icon and version information for Windows binaries.",
+    batches: "Source groups selected by include and exclude path patterns.",
+    unloaded: "Paths excluded from source discovery.",
+    deps: "Dependencies available to package code.",
+    test_deps: "Dependencies available only to package tests.",
+    grants: "Root approvals for capabilities requested by transitive dependencies.",
+    toolchain: "Blood compiler version for a standalone package, without a leading `v`.",
+  },
+  Workspace: {
+    members: "Workspace member directories or glob patterns.",
+    default: "Default subset of workspace member paths.",
+    grants: "Root approvals for capabilities requested by transitive dependencies.",
+    toolchain: "Blood compiler version for the workspace, without a leading `v`.",
+  },
+  Dep: {
+    name: "Name of the dependency package.",
+    source: "Dependency source: `.Workspace`, `.Blood`, `.Path { ... }`, or `.Git { ... }`.",
+    caps: "Capabilities this dependency may receive.",
+    allow_ffi: "Permit this dependency's native code.",
+    allow_callbacks: "Exact exported native callback names this dependency may define.",
+  },
+  Grant: {
+    via: "Dependency path from a direct dependency to the package receiving the grant.",
+    caps: "Capabilities approved for the transitive dependency.",
+    allow_ffi: "Permit native code in this transitive dependency.",
+    allow_callbacks: "Exact exported native callback names this transitive dependency may define.",
+  },
+  Git: {
+    url: "Git repository URL.",
+    rev: "Exact Git commit. Use at most one of `rev`, `tag`, or `branch`.",
+    tag: "Git tag. Use at most one of `rev`, `tag`, or `branch`.",
+    branch: "Git branch. Use at most one of `rev`, `tag`, or `branch`.",
+    version: "Expected package version.",
+    hash: "Expected package content hash.",
+    path: "Package directory inside the repository.",
+  },
+  Path: { path: "Dependency directory relative to the declaring package." },
+  Batch: {
+    name: "Name of this source batch.",
+    marks: "Marks that describe how the compiler loads the batch.",
+    include: "Path patterns that select files for the batch.",
+    exclude: "Path patterns that remove files from the batch.",
+  },
+  Windows: {
+    icon: "Package-relative icon file for the Windows binary.",
+    product: "Product name in Windows version information.",
+    company: "Company name in Windows version information.",
+    description: "File description in Windows version information.",
+    copyright: "Copyright text in Windows version information.",
+  },
+};
+
+interface Token {
+  text: string;
+  start: number;
+  end: number;
+}
+
+interface RecordScope {
+  tag?: string;
+  delimiter: "{" | "[";
+  start: number;
+  end: number;
+  fields: Token[];
+}
+
+function scanManifest(file: string, source: string, offset: number) {
+  const root = file === "package.blood" ? "Package" : file === "workspace.blood" ? "Workspace" : undefined;
+  if (!root) return;
+  const tokens: Token[] = [];
+  for (const match of source.matchAll(/\/\/[^\r\n]*|"(?:\\[\s\S]|[^"\\])*(?:"|$)|[A-Za-z_]\w*|\S/g)) {
+    const start = match.index;
+    const text = match[0];
+    const end = start + text.length;
+    if (start <= offset && (text.startsWith("//") && offset <= end || text.startsWith('"') && offset < end)) return;
+    if (!text.startsWith("//")) tokens.push({ text, start, end });
+  }
+  if (tokens[0]?.text !== root || tokens[1]?.text !== "{") return;
+  const scopes: RecordScope[] = [];
+  const stack: RecordScope[] = [];
+  for (const [index, token] of tokens.entries()) {
+    const current = stack.at(-1);
+    if (token.text === "{" || token.text === "[") {
+      const scope: RecordScope = {
+        tag: token.text === "{" ? tokens[index - 1]?.text : undefined,
+        delimiter: token.text, start: token.end, end: source.length, fields: [],
+      };
+      stack.push(scope);
+      scopes.push(scope);
+    } else if (current?.delimiter === "{" && token.text === "}" ||
+      current?.delimiter === "[" && token.text === "]") {
+      current.end = token.start;
+      stack.pop();
+    } else if (current?.delimiter === "{" && tokens[index + 1]?.text === ":" && /^[A-Za-z_]\w*$/.test(token.text)) {
+      current.fields.push(token);
+    }
+  }
+  const scope = scopes.reverse().find(scope => scope.start <= offset && offset <= scope.end);
+  if (!scope?.tag || !Object.hasOwn(manifestFields, scope.tag)) return;
+  return { tokens, scope, tag: scope.tag };
+}
+
+export function manifestFieldAt(file: string, source: string, offset: number) {
+  const manifest = scanManifest(file, source, offset);
+  if (!manifest) return;
+  const key = manifest.scope.fields.find(field => field.start <= offset && offset < field.end);
+  const fields = manifestFields[manifest.tag];
+  if (key && Object.hasOwn(fields, key.text)) {
+    return { key: key.text, description: fields[key.text], start: key.start, end: key.end };
+  }
+}
+
+export function manifestFieldCompletions(file: string, source: string, offset: number) {
+  const manifest = scanManifest(file, source, offset);
+  if (!manifest) return;
+  const { tokens, scope, tag } = manifest;
+  const word = tokens.find(token => token.start <= offset && offset <= token.end && /^[A-Za-z_]\w*$/.test(token.text));
+  const start = word?.start ?? offset;
+  const end = word?.end ?? offset;
+  const previous = tokens.reverse().find(token => token.end <= start);
+  const existingKey = scope.fields.find(field => field.start === start);
+  if (!existingKey && (!previous || previous.text === ":" || previous.text === "." ||
+    previous.text !== "{" && previous.text !== "," && !source.slice(previous.end, start).includes("\n"))) return;
+  const written = new Set(scope.fields.filter(field => field !== existingKey).map(field => field.text));
+  return { tag, start, end, hasColon: !!existingKey, fields: Object.keys(manifestFields[tag]).filter(key => !written.has(key)) };
+}

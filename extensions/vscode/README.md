@@ -89,6 +89,11 @@ the declaration in a read-only editor.
 Go to Definition also opens compiler-resolved source files from fetched
 packages in a read-only editor. It uses the compiler's existing package cache.
 
+## Package and workspace manifests
+
+Use completion in `package.blood` or `workspace.blood` to see available
+fields, and hover over a field name to read its description.
+
 ## Save and rename
 
 **Blood: Save Project** saves edited Blood files in the active project.
