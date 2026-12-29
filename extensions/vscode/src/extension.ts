@@ -1,5 +1,5 @@
 import { ProgressLocation, Uri, commands, window, workspace, type ExtensionContext } from "vscode";
-import { LanguageClient, Message, PublishDiagnosticsNotification, type LanguageClientOptions,
+import { HoverRequest, LanguageClient, Message, PublishDiagnosticsNotification, type LanguageClientOptions,
   type PublishDiagnosticsParams, type ServerOptions } from "vscode-languageclient/node";
 import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
@@ -9,6 +9,7 @@ import { isLengthDiagnostic } from "./lengthFix";
 import { isMatchDiagnostic } from "./matchFix";
 import { isFieldDiagnostic } from "./fieldFix";
 import { registerTesting } from "./testing";
+import { registerStandardLibrary, STANDARD_LIBRARY_SCHEME } from "./standardLibrary";
 import { registerTasks } from "./tasks";
 import { bloodProject, saveBloodProject } from "./toolchain";
 
@@ -32,6 +33,8 @@ async function standaloneCommand(context: ExtensionContext, configured: string |
 
 export async function activate(context: ExtensionContext): Promise<void> {
   const compilerFixDiagnostics = new Map<string, PublishDiagnosticsParams>();
+  const standardLibrary = registerStandardLibrary();
+  context.subscriptions.push(standardLibrary.provider);
   context.subscriptions.push(registerTesting(), registerLint(compilerFixDiagnostics), registerDebugging(), registerTasks(),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
@@ -56,6 +59,27 @@ export async function activate(context: ExtensionContext): Promise<void> {
   }
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ language: "blood" }],
+    middleware: {
+      async didOpen(document, next) {
+        if (document.uri.scheme !== STANDARD_LIBRARY_SCHEME) await next(document);
+      },
+      async didClose(document, next) {
+        if (document.uri.scheme !== STANDARD_LIBRARY_SCHEME) await next(document);
+      },
+      async provideDefinition(document, position, token, next) {
+        const result = await next(document, position, token);
+        if (result && (!Array.isArray(result) || result.length)) return result;
+        return await standardLibrary.definition(document, position, token, async symbol => {
+          const runningClient = client;
+          if (!runningClient) return false;
+          const params = runningClient.code2ProtocolConverter.asTextDocumentPositionParams(document, position);
+          const hover = await runningClient.sendRequest(HoverRequest.type, params, token).catch(() => null);
+          const contents = hover?.contents;
+          if (!contents || typeof contents !== "object" || !("kind" in contents) || contents.kind !== "markdown") return false;
+          return contents.value.split("```")[1]?.match(/[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+/g)?.includes(symbol) ?? false;
+        }) ?? result;
+      },
+    },
     connectionOptions: {
       messageStrategy: {
         handleMessage(message, next) {

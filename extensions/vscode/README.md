@@ -80,6 +80,12 @@ To upgrade a Blood project from 0.0.23, update its dependencies with Blood
 [Blood 0.0.24 upgrade notes](https://github.com/anomalyco/blood/releases/tag/v0.0.24#upgrade)
 for how to apply the migration.
 
+## Standard library source
+
+Use **Go to Definition** on a qualified standard library symbol such as
+`std.json.encode`. If the configured compiler can resolve it, VS Code opens
+the declaration in a read-only editor.
+
 ## Save and rename
 
 **Blood: Save Project** saves edited Blood files in the active project.

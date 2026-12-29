@@ -37,11 +37,15 @@ async function checkIndentation(root) {
   writeFileSync(uri.fsPath, 'fn smoke() {');
   const document = await vscode.workspace.openTextDocument(uri);
   const editor = await vscode.window.showTextDocument(document);
-  await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
   editor.options = { insertSpaces: true, tabSize: 4 };
   const end = document.lineAt(0).range.end;
   editor.selection = new vscode.Selection(end, end);
-  await vscode.commands.executeCommand('type', { text: '\n' });
+  await until(async () => {
+    if (document.lineCount > 1) return true;
+    await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
+    await vscode.commands.executeCommand('type', { text: '\n' });
+    return document.lineCount > 1;
+  }, 'the focused test editor should receive the newline');
   assert.deepEqual(editor.selection.active, new vscode.Position(1, 4), 'opening brace should indent');
   await vscode.commands.executeCommand('type', { text: 'let n = 1' });
   await vscode.commands.executeCommand('type', { text: '\n' });
@@ -169,6 +173,23 @@ async function checkEffectRows(document) {
   }
 }
 
+async function checkStandardLibraryDefinition(document) {
+  const original = document.getText();
+  await replace(document, original.length, 0, '\nfn show_json() -> str { std.json.encode(5u64) }\n');
+  const definition = await until(async () => {
+    const targets = await vscode.commands.executeCommand('vscode.executeDefinitionProvider',
+      document.uri, at(document, 'std.json.encode', 'std.json.'.length));
+    return targets?.find(target => target.uri?.scheme === 'blood-stdlib');
+  }, 'Go to Definition should resolve the standard library declaration');
+  const source = await vscode.workspace.openTextDocument(definition.uri);
+  assert.equal(source.languageId, 'blood');
+  const start = definition.range.start;
+  const declaration = source.lineAt(start.line).text;
+  assert.match(declaration.slice(start.character), /^encode\b/, `unexpected declaration: ${declaration}`);
+  assert(!source.isDirty, 'opening the compiler declaration should leave the read-only document clean');
+  await replace(document, original.length, document.getText().length - original.length, '');
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -197,6 +218,8 @@ exports.run = async function () {
   await checkMissingMatchArms(main);
   await checkMissingFields(main);
   verified += ', plus quick fixes for missing match arms and required fields';
+  await checkStandardLibraryDefinition(main);
+  verified += ', plus read-only standard library definitions';
   let note = '';
   if (!compilerOnly) {
     await checkEffectRows(main);
