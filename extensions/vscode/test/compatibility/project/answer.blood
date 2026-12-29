@@ -19,6 +19,10 @@ impl Describe for Config {
     }
 }
 
+fn describe_config(config: Config) -> str {
+    config.describe()
+}
+
 fn make_config() -> Config {
     Config { value: answer() }
 }

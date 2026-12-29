@@ -182,16 +182,26 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 if connection.handle_shutdown(&request)? {
                     return Ok(());
                 }
-                let response = if let Some(compiler) = compiler.as_mut().filter(|_| {
-                    matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD)
-                }) {
-                    let fallback = handle_request(&workspace, &colors, request.clone(), versioned_edits, compiler_executable.as_deref());
-                    match compiler.navigate(request, fallback) {
+                let navigation = matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD);
+                if !navigation {
+                    let response = handle_request(&workspace, &colors, request, versioned_edits, compiler_executable.as_deref());
+                    connection.sender.send(response.into())?;
+                    continue;
+                }
+                let (response, trait_origins) = if request.method == GotoDefinition::METHOD {
+                    let (result, trait_origins) = serde_json::from_value::<GotoDefinitionParams>(request.params.clone())
+                        .ok().and_then(|params| definition(&workspace, params)).unzip();
+                    (Response::new_ok(request.id.clone(), result), trait_origins.unwrap_or_default())
+                } else {
+                    (handle_request(&workspace, &colors, request.clone(), versioned_edits, compiler_executable.as_deref()), vec![])
+                };
+                let response = if let Some(compiler) = compiler.as_mut() {
+                    match compiler.navigate(request, response, trait_origins) {
                         Ok(()) => continue,
                         Err(fallback) => fallback,
                     }
                 } else {
-                    handle_request(&workspace, &colors, request, versioned_edits, compiler_executable.as_deref())
+                    response
                 };
                 connection.sender.send(Message::Response(response))?;
             }
@@ -242,12 +252,6 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
                 let document = workspace.document(&path_of(&params.text_document.uri)?)?;
                 Some(SemanticTokensResult::Tokens(SemanticTokens { result_id: None, data: colors.tokens(document) }))
             });
-            Response::new_ok(request.id, result)
-        }
-        GotoDefinition::METHOD => {
-            let result = serde_json::from_value::<GotoDefinitionParams>(request.params)
-                .ok()
-                .and_then(|params| definition(workspace, params));
             Response::new_ok(request.id, result)
         }
         GotoTypeDefinition::METHOD => {
@@ -379,7 +383,7 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
     }
 }
 
-fn definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
+fn definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<(GotoDefinitionResponse, Vec<Location>)> {
     let position = params.text_document_position_params;
     let path = path_of(&position.text_document.uri)?;
     let Some(document) = workspace.document(&path) else {
@@ -387,19 +391,8 @@ fn definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<Got
         return None;
     };
     let offset = document.offset(position.position.line, position.position.character);
-    let locations: Vec<Location> = workspace
-        .definition(&path, offset)
-        .into_iter()
-        .filter_map(|target| {
-            let document = workspace.document(&target.path)?;
-            let (start_line, start_char) = document.position(target.start);
-            let (end_line, end_char) = document.position(target.end);
-            Some(Location::new(
-                uri_of(&target.path)?,
-                Range::new(Position::new(start_line, start_char), Position::new(end_line, end_char)),
-            ))
-        })
-        .collect();
+    let (targets, trait_origins) = workspace.definitions_with_trait_origins(&path, offset);
+    let locations: Vec<Location> = targets.iter().filter_map(|target| location(workspace, target)).collect();
     eprintln!(
         "definition at {}:{}:{}: {} found",
         path.display(),
@@ -407,7 +400,10 @@ fn definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<Got
         position.position.character + 1,
         locations.len()
     );
-    (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
+    (!locations.is_empty()).then(|| {
+        let origins = trait_origins.into_iter().flatten().filter_map(|target| location(workspace, &target)).collect();
+        (GotoDefinitionResponse::Array(locations), origins)
+    })
 }
 
 fn type_definition(workspace: &Workspace, params: GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
@@ -575,7 +571,7 @@ fn symbol(workspace: &Workspace, item: analysis::Declaration) -> Option<SymbolIn
     let kind = match item.kind {
         analysis::Kind::Variable => SymbolKind::VARIABLE,
         analysis::Kind::Function => SymbolKind::FUNCTION,
-        analysis::Kind::Method => SymbolKind::METHOD,
+        analysis::Kind::Method | analysis::Kind::ImplMethod => SymbolKind::METHOD,
         analysis::Kind::Struct => SymbolKind::STRUCT,
         analysis::Kind::Enum => SymbolKind::ENUM,
         analysis::Kind::Trait => SymbolKind::INTERFACE,
@@ -648,7 +644,7 @@ fn completions(workspace: &Workspace, params: CompletionParams) -> Vec<Completio
             kind: Some(match c.kind {
                 analysis::Kind::Variable => CompletionItemKind::VARIABLE,
                 analysis::Kind::Function => CompletionItemKind::FUNCTION,
-                analysis::Kind::Method => CompletionItemKind::METHOD,
+                analysis::Kind::Method | analysis::Kind::ImplMethod => CompletionItemKind::METHOD,
                 analysis::Kind::Struct => CompletionItemKind::STRUCT,
                 analysis::Kind::Enum => CompletionItemKind::ENUM,
                 analysis::Kind::Trait => CompletionItemKind::INTERFACE,

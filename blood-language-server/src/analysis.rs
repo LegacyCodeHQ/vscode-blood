@@ -72,6 +72,7 @@ pub enum Kind {
     Variable,
     Function,
     Method,
+    ImplMethod,
     Struct,
     Enum,
     Trait,
@@ -143,6 +144,8 @@ pub(crate) struct Declaration {
     /// A field's or constant's type, or a function's return type.
     value_type: Option<String>,
     pub(crate) target: Target,
+    /// Trait and operation declarations for a concrete method body.
+    trait_origins: Option<Box<[Target; 2]>>,
 }
 
 #[derive(Default)]
@@ -214,9 +217,20 @@ impl Workspace {
 
     /// Where the name at `offset` in `path` is declared.
     pub fn definition(&self, path: &Path, offset: usize) -> Vec<Target> {
-        let Some(document) = self.documents.get(path) else { return vec![] };
-        let Some(node) = name_at(document, offset) else { return vec![] };
-        self.resolve(&self.declarations(), path, document, node)
+        self.definitions_with_trait_origins(path, offset).0
+    }
+
+    pub fn definitions_with_trait_origins(&self, path: &Path, offset: usize) -> (Vec<Target>, Option<[Target; 2]>) {
+        let Some(document) = self.documents.get(path) else { return (vec![], None) };
+        let Some(node) = name_at(document, offset) else { return (vec![], None) };
+        let declarations = self.declarations();
+        let targets = self.resolve(&declarations, path, document, node);
+        let origin = match targets.as_slice() {
+            [target] => declarations.iter().find(|item| item.target == *target)
+                .and_then(|item| item.trait_origins.as_deref().cloned()),
+            _ => None,
+        };
+        (targets, origin)
     }
 
     /// Where the effective type of the name at `offset` is declared.
@@ -686,7 +700,11 @@ impl Workspace {
         let segments: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
         let Some((first, rest)) = segments.split_first() else { return vec![] };
         let declarations = self.declarations();
-        let as_completion = |d: &Declaration| Completion { label: d.name.clone(), kind: d.kind, detail: d.detail.clone() };
+        let as_completion = |d: &Declaration| Completion {
+            label: d.name.clone(),
+            kind: if d.kind == Kind::ImplMethod { Kind::Method } else { d.kind },
+            detail: d.detail.clone(),
+        };
 
         let root = document.tree.root_node();
         let first_start = path_start + (before[path_start..].len() - path.len());
@@ -716,7 +734,7 @@ impl Workspace {
             // A type, enum or service: its methods, variants or operations.
             return declarations
                 .iter()
-                .filter(|d| d.owner.as_deref() == Some(*last) && d.kind != Kind::Field)
+                .filter(|d| d.owner.as_deref() == Some(*last) && !matches!(d.kind, Kind::Field | Kind::ImplMethod))
                 .map(as_completion)
                 .collect();
         }
@@ -862,7 +880,7 @@ impl Workspace {
         let members: Vec<Target> = match owner {
             Some(owner) => declarations
                 .iter()
-                .filter(|d| d.owner.as_deref() == Some(*owner) && d.name == *last)
+                .filter(|d| d.owner.as_deref() == Some(*owner) && d.name == *last && d.kind != Kind::ImplMethod)
                 .map(|d| d.target.clone())
                 .collect(),
             None => vec![],
@@ -938,7 +956,63 @@ impl Workspace {
         for (path, document) in &self.documents {
             collect_declarations(path, document, &mut out);
         }
+        let mut implementations = Vec::new();
+        for (path, document) in &self.documents {
+            let namespace = document_namespace(document);
+            for item in named_children(document.tree.root_node()).into_iter().filter(|item| item.kind() == "impl_item") {
+                self.collect_impl_methods(path, document, item, namespace.as_deref(), &out, &mut implementations);
+            }
+        }
+        out.extend(implementations);
         out
+    }
+
+    fn collect_impl_methods(&self, path: &Path, document: &Document, item: Node, namespace: Option<&str>,
+        declarations: &[Declaration], out: &mut Vec<Declaration>) {
+        if named_children(item).iter().any(|child| child.kind() == "type_parameters") {
+            return;
+        }
+        let Some(receiver) = item.child_by_field_name("type").map(|node| document.text_of(node)) else { return };
+        let Some(trait_path) = item.child_by_field_name("trait").map(|node| document.text_of(node)) else { return };
+        let Some(receiver) = concrete_nominal(declarations, receiver, namespace, &[Kind::Struct, Kind::Enum]) else { return };
+        let Some(trait_decl) = concrete_nominal(declarations, trait_path, namespace, &[Kind::Trait]) else { return };
+        let Some(home) = self.document(&trait_decl.target.path) else { return };
+        let Some(trait_node) = name_at(home, trait_decl.target.start).and_then(|name| name.parent()) else { return };
+        if named_children(trait_node).iter().any(|child| child.kind() == "type_parameters") {
+            return;
+        }
+        for operation in named_children(trait_node).into_iter().filter(|child| child.kind() == "fn_item") {
+            let Some(parameter) = operation.child_by_field_name("parameters").and_then(|params| {
+                named_children(params).into_iter().find(|parameter| parameter.kind() == "parameter")
+            }) else { continue };
+            let Some(ty) = parameter.child_by_field_name("type") else { continue };
+            if !matches!(one_line(home.text_of(ty)).as_str(), "Self" | "view Self") {
+                continue;
+            }
+            let Some(operation_name) = operation.child_by_field_name("name") else { continue };
+            let name = strip_raw(home.text_of(operation_name));
+            if name == "copy" {
+                continue;
+            }
+            let Some((method_name, method)) = implementation_member(document, item, name)
+                .and_then(|name| name.parent().map(|function| (name, function))) else { continue };
+            if method.kind() != "fn_item" || method.child_by_field_name("body").is_none() {
+                continue;
+            }
+            out.push(Declaration {
+                owner: Some(receiver.name.clone()),
+                name: name.to_string(),
+                kind: Kind::ImplMethod,
+                detail: Some(signature(document, method)),
+                namespace: receiver.namespace.clone(),
+                value_type: method.child_by_field_name("return").map(|ty| document.text_of(ty).to_string()),
+                target: target(path, method_name),
+                trait_origins: Some(Box::new([
+                    trait_decl.target.clone(),
+                    target(&trait_decl.target.path, operation_name),
+                ])),
+            });
+        }
     }
 }
 
@@ -1314,10 +1388,33 @@ fn binding_type(document: &Document, binding: Node) -> Option<String> {
 
 fn members_of_type<'a>(declarations: &'a [Declaration], ty: &str) -> Vec<&'a Declaration> {
     let Some(path) = type_path_head(ty) else { return vec![] };
-    declarations.iter().filter(|d| {
-        matches!(d.kind, Kind::Field | Kind::Method)
+    let allow_impl = !ty.contains('<') && declarations.iter().filter(|item| {
+        matches!(item.kind, Kind::Struct | Kind::Enum)
+            && matches_type_path(path, &item.name, item.namespace.as_deref())
+    }).take(2).count() == 1;
+    let candidates: Vec<_> = declarations.iter().filter(|d| {
+        (matches!(d.kind, Kind::Field | Kind::Method) || allow_impl && d.kind == Kind::ImplMethod)
             && d.owner.as_deref().is_some_and(|owner| matches_type_path(path, owner, d.namespace.as_deref()))
+    }).collect();
+    candidates.iter().copied().filter(|member| {
+        // Inherent members take precedence. Multiple impls with the same method
+        // name require compiler dispatch and should not produce a guessed target.
+        member.kind != Kind::ImplMethod
+            || candidates.iter().filter(|other| other.name == member.name).take(2).count() == 1
     }).collect()
+}
+
+fn concrete_nominal<'a>(declarations: &'a [Declaration], path: &str, namespace: Option<&str>, kinds: &[Kind]) -> Option<&'a Declaration> {
+    if !is_simple_type_path(path) {
+        return None;
+    }
+    let mut candidates = declarations.iter().filter(|declaration| {
+        kinds.contains(&declaration.kind)
+            && matches_type_path(path, &declaration.name, declaration.namespace.as_deref())
+            && (path.contains('.') || declaration.namespace.as_deref() == namespace)
+    });
+    let item = candidates.next()?;
+    candidates.next().is_none().then_some(item)
 }
 
 /// One line of whitespace-collapsed text.
@@ -1471,6 +1568,7 @@ fn collect_fields(path: &Path, document: &Document, container: Node, owner: &str
             namespace: namespace.clone(),
             value_type: field_type,
             target: target(path, name),
+            trait_origins: None,
         });
     }
 }
@@ -1509,6 +1607,7 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     namespace: namespace.clone(),
                     value_type: type_text("return"),
                     target: target(path, last),
+                    trait_origins: None,
                 });
             }
             "struct_item" | "const_item" | "layer_item" => {
@@ -1526,6 +1625,7 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     namespace: namespace.clone(),
                     value_type: type_text("type"),
                     target: target(path, last),
+                    trait_origins: None,
                 });
                 if kind == Kind::Struct {
                     collect_fields(path, document, item, &struct_name, &namespace, out);
@@ -1548,6 +1648,7 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                     namespace: namespace.clone(),
                     value_type: None,
                     target: target(path, last),
+                    trait_origins: None,
                 });
                 for member in named_children(item).into_iter().filter(|member| matches!(member.kind(), "variant" | "fn_item" | "const_item")) {
                     if let Some(member_name) = member.child_by_field_name("name") {
@@ -1561,6 +1662,7 @@ fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declarat
                             namespace: namespace.clone(),
                             value_type: member.child_by_field_name("return").map(|t| document.text_of(t).to_string()),
                             target: target(path, member_name),
+                            trait_origins: None,
                         });
                         if kind == Kind::EnumMember {
                             collect_fields(path, document, member, &format!("{type_name}.{name}"), &namespace, out);
@@ -1968,6 +2070,35 @@ mod tests {
     fn completes_fields_and_methods_of_a_typed_local() {
         let main = "fn f(cfg: Config) {\n    cfg.|\n}\n";
         assert_eq!(completions(&[("model.blood", MODEL), ("main.blood", main)], "main.blood"), ["load:Method", "offline:Field", "root:Field"]);
+    }
+
+    #[test]
+    fn completes_trait_methods_for_the_concrete_receiver() {
+        let model = "namespace model\nstruct Widget {}\nstruct Other {}\ntrait Describe { fn describe(value: Self) -> u64; fn make(id: u64) -> Self; }\ntrait OtherOnly { fn other_only(value: Self) -> u64; }\n";
+        let implementations = "namespace model\nimpl Describe for Widget { fn describe(value: Self) -> u64 { 1u64 } fn make(id: u64) -> Self { Widget {} } }\nimpl OtherOnly for Other { fn other_only(value: Self) -> u64 { 2u64 } }\n";
+        let unrelated = "namespace unrelated\nstruct Widget {}\ntrait Secret { fn secret(value: Self) -> u64; }\nimpl Secret for Widget { fn secret(value: Self) -> u64 { 3u64 } }\n";
+        let main = "fn read(item: model.Widget) { item.| }\n";
+        assert_eq!(completions(&[("model.blood", model), ("impls.blood", implementations),
+            ("unrelated.blood", unrelated), ("main.blood", main)], "main.blood"), ["describe:Method"]);
+    }
+
+    #[test]
+    fn navigates_to_the_trait_method_implementation_on_a_concrete_value() {
+        let model = "struct Widget {}\ntrait Describe { fn describe(value: Self) -> u64; }\n";
+        let implementation = "impl Describe for Widget { fn describe(value: Self) -> u64 { 1u64 } }\n";
+        let main = "fn read(item: Widget) -> u64 { item.des|cribe() }\n";
+        assert_eq!(definitions(&[("model.blood", model), ("impl.blood", implementation),
+            ("main.blood", main)], "main.blood"), ["impl.blood:1:describe"]);
+    }
+
+    #[test]
+    fn leaves_ambiguous_trait_methods_unresolved_and_prefers_inherent_methods() {
+        let model = "struct Widget {}\ntrait A { fn size(value: Self) -> u64; }\ntrait B { fn size(value: Self) -> u64; }\nimpl A for Widget { fn size(value: Self) -> u64 { 1u64 } }\nimpl B for Widget { fn size(value: Self) -> u64 { 2u64 } }\n";
+        let main = "fn read(item: Widget) -> u64 { item.si|ze() }\n";
+        assert!(definitions(&[("model.blood", model), ("main.blood", main)], "main.blood").is_empty());
+        let companion = "fn Widget.size(value: Widget) -> u64 { 3u64 }\n";
+        assert_eq!(definitions(&[("model.blood", model), ("companion.blood", companion), ("main.blood", main)],
+            "main.blood"), ["companion.blood:1:size"]);
     }
 
     #[test]

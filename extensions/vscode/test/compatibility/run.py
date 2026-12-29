@@ -167,6 +167,24 @@ def probe_server(command, project, environment, standalone):
                     raise AssertionError("field rename should expand both the shorthand initializer and pattern")
                 support[method] = "Supported" if advertised else "Responds without advertising"
             if standalone:
+                dot_call = "config.describe()"
+                completion = server.request("textDocument/completion", {
+                    "textDocument": {"uri": answer_uri},
+                    "position": position(answer_source, dot_call, len("config.")),
+                })["result"]
+                items = completion.get("items", []) if isinstance(completion, dict) else completion
+                if not any(item["label"] == "describe" and item["kind"] == 2 for item in items or []):
+                    raise AssertionError("trait method completion should include Describe's method")
+                targets = server.request("textDocument/definition", {
+                    "textDocument": {"uri": answer_uri},
+                    "position": position(answer_source, dot_call, len("config.d")),
+                })["result"]
+                impl_position = position(answer_source, "fn describe(value: Config)", len("fn "))
+                if isinstance(targets, dict):
+                    targets = [targets]
+                if not any(location["uri"] == answer_uri and location["range"]["start"] == impl_position
+                           for location in targets or []):
+                    raise AssertionError(f"trait dot call should navigate to the concrete implementation: {targets}")
                 completion = server.request("textDocument/completion", {
                     "textDocument": {"uri": answer_uri},
                     "position": position(answer_source, "holder.value.number", len("holder.")),

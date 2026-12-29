@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use lsp_server::{Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{Notification as _, PublishDiagnostics};
-use lsp_types::{InitializeParams, PublishDiagnosticsParams, Uri};
+use lsp_types::{GotoDefinitionResponse, InitializeParams, Location, PublishDiagnosticsParams, Range, Uri};
 use serde_json::{Value, json};
 
 /// A separate, optional Blood compiler process serving the same workspace.
@@ -24,6 +24,7 @@ pub struct Compiler {
 struct PendingNavigation {
     fallback: Response,
     deadline: Instant,
+    trait_origins: Vec<Location>,
 }
 
 impl Compiler {
@@ -76,7 +77,7 @@ impl Compiler {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Blood language server stopped"))
     }
 
-    pub fn navigate(&mut self, mut request: Request, fallback: Response) -> Result<(), Response> {
+    pub fn navigate(&mut self, mut request: Request, fallback: Response, trait_origins: Vec<Location>) -> Result<(), Response> {
         self.next_request += 1;
         let id = RequestId::from(format!("navigation-{}", self.next_request));
         request.id = id.clone();
@@ -86,6 +87,7 @@ impl Compiler {
         self.navigation.insert(id, PendingNavigation {
             fallback,
             deadline: Instant::now() + Duration::from_secs(2),
+            trait_origins,
         });
         Ok(())
     }
@@ -95,6 +97,10 @@ impl Compiler {
         let fallback = pending.fallback;
         match response.response_result {
             Ok(result) if !result.is_null() && !result.as_array().is_some_and(Vec::is_empty) => {
+                if !pending.trait_origins.is_empty() && points_only_at_trait_origin(&result, &pending.trait_origins)
+                {
+                    return Some(fallback);
+                }
                 Some(Response::new_ok(fallback.id, result))
             }
             _ => Some(fallback),
@@ -128,6 +134,22 @@ impl Compiler {
         self.diagnostic_uris.drain().map(|uri| {
             Notification::new(PublishDiagnostics::METHOD.into(), PublishDiagnosticsParams::new(uri, vec![], None))
         })
+    }
+}
+
+fn points_only_at_trait_origin(result: &Value, origins: &[Location]) -> bool {
+    let matches = |uri: &Uri, range: Range| {
+        origins.iter().any(|origin| uri == &origin.uri && (range.start == origin.range.start
+            || range.start < origin.range.end && origin.range.start < range.end))
+    };
+    match serde_json::from_value::<GotoDefinitionResponse>(result.clone()) {
+        Ok(GotoDefinitionResponse::Scalar(location)) => matches(&location.uri, location.range),
+        Ok(GotoDefinitionResponse::Array(locations)) => {
+            matches!(locations.as_slice(), [location] if matches(&location.uri, location.range))
+        }
+        Ok(GotoDefinitionResponse::Link(links)) => matches!(links.as_slice(), [link]
+            if matches(&link.target_uri, link.target_selection_range)),
+        Err(_) => false,
     }
 }
 
