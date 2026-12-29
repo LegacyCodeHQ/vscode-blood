@@ -220,6 +220,16 @@ async function checkManifestEditing(root) {
   await replace(manifest, close, '    \n'.length, '');
 }
 
+async function checkDependencyTasks(root) {
+  const offered = await vscode.tasks.fetchTasks({ type: 'blood' });
+  for (const [action, command] of [['pkg-fetch', 'fetch'], ['pkg-lock', 'lock']]) {
+    const task = offered.find(candidate => candidate.definition.action === action && candidate.definition.project === '.');
+    assert(task, `expected a Blood task for pkg ${command}`);
+    assert.deepEqual(task.execution.args, ['pkg', command]);
+    assert.equal(task.execution.options.cwd, root.fsPath);
+  }
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -253,6 +263,8 @@ exports.run = async function () {
   verified += ', plus read-only standard library and fetched package definitions';
   await checkManifestEditing(root);
   verified += ', plus package manifest completion and hover';
+  await checkDependencyTasks(root);
+  verified += ', plus dependency repair tasks';
   let note = '';
   if (!compilerOnly) {
     await checkEffectRows(main);

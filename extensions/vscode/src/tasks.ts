@@ -2,7 +2,7 @@ import { relative } from "node:path";
 import { Disposable, ProcessExecution, Task, TaskDefinition, TaskGroup, Uri, commands, tasks, window, workspace } from "vscode";
 import { bloodExecutable, bloodProject, projectRoots } from "./toolchain";
 
-const ACTIONS = ["check", "build", "run", "test", "lint"] as const;
+const ACTIONS = ["check", "build", "run", "test", "lint", "pkg-fetch", "pkg-lock"] as const;
 type Action = typeof ACTIONS[number];
 
 function projectPath(root: Uri): string {
@@ -15,8 +15,10 @@ function bloodTask(root: Uri, action: Action, definition: TaskDefinition): Task 
   const compiler = bloodExecutable(root);
   if (!folder || !compiler) return;
   const project = projectPath(root);
-  const name = project === "." ? action : `${action} (${project})`;
-  const task = new Task(definition, folder, name, "Blood", new ProcessExecution(compiler, [action], { cwd: root.fsPath }));
+  const command = action === "pkg-fetch" ? ["pkg", "fetch"] : action === "pkg-lock" ? ["pkg", "lock"] : [action];
+  const label = action === "pkg-fetch" ? "Fetch dependencies" : action === "pkg-lock" ? "Refresh dependency lock" : action;
+  const name = project === "." ? label : `${label} (${project})`;
+  const task = new Task(definition, folder, name, "Blood", new ProcessExecution(compiler, command, { cwd: root.fsPath }));
   if (action === "build") task.group = TaskGroup.Build;
   if (action === "test") task.group = TaskGroup.Test;
   return task;

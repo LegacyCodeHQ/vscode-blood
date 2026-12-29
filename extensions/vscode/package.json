@@ -55,7 +55,7 @@
         "type": "blood",
         "required": ["action"],
         "properties": {
-          "action": { "type": "string", "enum": ["check", "build", "run", "test", "lint"] },
+          "action": { "type": "string", "enum": ["check", "build", "run", "test", "lint", "pkg-fetch", "pkg-lock"] },
           "project": { "type": "string", "description": "Blood project folder relative to this workspace folder." }
         }
       }

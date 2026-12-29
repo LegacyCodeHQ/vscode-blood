@@ -94,6 +94,10 @@ packages in a read-only editor. It uses the compiler's existing package cache.
 Use completion in `package.blood` or `workspace.blood` to see available
 fields, and hover over a field name to read its description.
 
+Use **Tasks: Run Task** and choose **Blood: Fetch dependencies** to populate
+the package cache from the lockfile, or **Blood: Refresh dependency lock**
+after saving dependency changes to the manifest.
+
 ## Save and rename
 
 **Blood: Save Project** saves edited Blood files in the active project.
