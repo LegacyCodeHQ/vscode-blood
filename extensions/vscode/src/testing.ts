@@ -1,6 +1,8 @@
 import { basename, isAbsolute } from "node:path";
-import { CancellationToken, CancellationTokenSource, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfileKind, TestRunRequest, Uri, tests, window, workspace } from "vscode";
+import { CancellationToken, CancellationTokenSource, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, tests, window, workspace } from "vscode";
 import { continuousTests } from "./continuousTests";
+import { debugBloodTest } from "./debug";
+import { supportsTestExport } from "./debugTest";
 import { bloodExecutable, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { testProfileArgs } from "./testProfileArgs";
 import { formatTestTrace, type TestTrace } from "./testTrace";
@@ -73,6 +75,8 @@ export function registerTesting(): Disposable {
   const cases = new Map<string, Case>();
   const watcher = workspace.createFileSystemWatcher("**/*.blood");
   const continuousSessions = new Set<CancellationTokenSource>();
+  const nativeDebug = new TestTag("native-debug");
+  let debugProfile: TestRunProfile | undefined;
   let discovery: Promise<void> | undefined;
 
   async function refresh(): Promise<void> {
@@ -91,7 +95,14 @@ export function registerTesting(): Disposable {
         continue;
       }
       try {
-        const entries = JSON.parse(await runBlood(compiler, ["map", "--kind", "test", "--all", "--json"], root.fsPath)) as TestEntry[];
+        const [listing, canDebug] = await Promise.all([
+          runBlood(compiler, ["map", "--kind", "test", "--all", "--json"], root.fsPath),
+          process.platform === "darwin" || process.platform === "linux"
+            ? runBlood(compiler, ["test", "--help"], root.fsPath, AbortSignal.timeout(5000))
+              .then(supportsTestExport, () => false)
+            : false,
+        ]);
+        const entries = JSON.parse(listing) as TestEntry[];
         if (!Array.isArray(entries)) throw new Error("Blood did not return a test list.");
         const files = new Map<string, { item: TestItem; source: string }>();
         for (const entry of entries) {
@@ -107,6 +118,11 @@ export function registerTesting(): Disposable {
           }
           const id = JSON.stringify([root.toString(), entry.name]);
           const item = controller.createTestItem(id, entry.name, uri);
+          if (canDebug) {
+            project.tags = [nativeDebug];
+            file.item.tags = [nativeDebug];
+            item.tags = [nativeDebug];
+          }
           // The compiler identifies the declaration and file. Use its quoted name to add a gutter range.
           const declaration = [...file.source.matchAll(/^\s*(?:test|prop)\s+"((?:[^"\\\r\n]|\\.)*)"/gm)]
             .find(match => entry.name.endsWith("." + match[1]) || entry.name === match[1]);
@@ -125,6 +141,42 @@ export function registerTesting(): Disposable {
     cases.clear();
     for (const test of nextCases.values()) cases.set(test.item.id, test);
     controller.items.replace(projects);
+    if (projects.some(project => project.tags.includes(nativeDebug))) {
+      debugProfile ??= controller.createRunProfile("Debug Blood Test", TestRunProfileKind.Debug, runDebug, true, nativeDebug);
+    } else {
+      debugProfile?.dispose();
+      debugProfile = undefined;
+    }
+  }
+
+  async function runDebug(request: TestRunRequest, token: CancellationToken): Promise<void> {
+    if (!workspace.isTrusted || token.isCancellationRequested) return;
+    const selected = selectedCases(request, cases.values()).filter(test => test.item.tags.includes(nativeDebug));
+    if (selected.length !== 1) {
+      void window.showInformationMessage("Select one Blood test to debug.");
+      return;
+    }
+    const [test] = selected;
+    const seed = await window.showInputBox({
+      title: "Debug Blood Test",
+      prompt: "Enter a seed for a seeded test, or leave blank for a plain test.",
+      validateInput: input => !input.trim() || testProfileArgs("seed", input) ? undefined : "Enter an unsigned 64-bit seed.",
+    }, token);
+    if (seed === undefined || token.isCancellationRequested) return;
+    const run = controller.createTestRun(request);
+    run.started(test.item);
+    try {
+      const result = await debugBloodTest(test.root, test.name, seed.trim() || undefined, token);
+      if (token.isCancellationRequested) run.skipped(test.item);
+      else if (!result.started) run.errored(test.item, new TestMessage("Blood could not start the debugger."));
+      else if (result.exitCode === 0) run.passed(test.item);
+      else if (result.exitCode !== undefined) run.failed(test.item, new TestMessage(`Test exited with status ${result.exitCode}.`));
+      else run.skipped(test.item);
+    } catch (error) {
+      run.errored(test.item, new TestMessage(String(error)));
+    } finally {
+      run.end();
+    }
   }
 
   function discover(): Promise<void> {

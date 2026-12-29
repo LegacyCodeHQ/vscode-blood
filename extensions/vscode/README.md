@@ -63,6 +63,11 @@ files in their projects change on disk.
 Test Results. **Trace Blood failure** runs the trace using the failure's
 recorded replay token.
 
+When the configured compiler supports `blood test --emit-exe`, choose
+**Debug Blood Test** for a single native test in the Testing view. Set
+breakpoints in the test's source before starting. Enter a seed for seeded
+tests. VM-only tests and tests that use a tape can use the trace profiles.
+
 ## Lint and quick fixes
 
 Run **Blood: Lint Current File** to see lint findings in Problems, or enable
