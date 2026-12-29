@@ -58,3 +58,15 @@ fn explicit_reply_number(reply: Reply) -> i32 {
         Reply.Err { payload: error_code } => error_code,
     }
 }
+
+struct Holder<T> {
+    value: T,
+}
+
+struct NestedItem {
+    number: i32,
+}
+
+fn held_number(holder: Holder<NestedItem>) -> i32 {
+    holder.value.number
+}

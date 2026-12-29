@@ -167,6 +167,20 @@ def probe_server(command, project, environment, standalone):
                     raise AssertionError("field rename should expand both the shorthand initializer and pattern")
                 support[method] = "Supported" if advertised else "Responds without advertising"
             if standalone:
+                completion = server.request("textDocument/completion", {
+                    "textDocument": {"uri": answer_uri},
+                    "position": position(answer_source, "holder.value.number", len("holder.")),
+                })["result"]
+                items = completion.get("items", []) if isinstance(completion, dict) else completion
+                if not any(item["label"] == "value" and item.get("detail") == "NestedItem" for item in items):
+                    raise AssertionError("generic field completion should show its substituted type")
+                target = server.request("textDocument/typeDefinition", {
+                    "textDocument": {"uri": answer_uri},
+                    "position": position(answer_source, "holder.value.number", len("holder.v")),
+                })["result"]
+                if not any(location["uri"] == answer_uri and location["range"]["start"] ==
+                           position(answer_source, "struct NestedItem", len("struct ")) for location in target or []):
+                    raise AssertionError("generic field type definition should resolve to NestedItem")
                 variant_rename = server.request("textDocument/rename", {
                     "textDocument": {"uri": answer_uri},
                     "position": position(answer_source, "payload: 2"),

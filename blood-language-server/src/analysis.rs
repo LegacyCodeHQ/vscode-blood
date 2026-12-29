@@ -225,6 +225,16 @@ impl Workspace {
         let Some(node) = name_at(document, offset) else { return vec![] };
         let declarations = self.declarations();
         let resolved = self.resolve(&declarations, path, document, node);
+        let names = qualified_names(node);
+        let receiver = if names.len() > 1 && is_value_name(names[0]) {
+            let first = names[0];
+            let fields: Vec<_> = names[1..names.len() - 1].iter()
+                .map(|name| strip_raw(document.text_of(*name))).collect();
+            find_local(document, first, strip_raw(document.text_of(first)))
+                .and_then(|binding| self.local_member_receiver(document, binding, &fields, &declarations))
+        } else {
+            None
+        };
         let mut found = Vec::new();
         for target in resolved {
             let declaration = declarations.iter().find(|declaration| declaration.target == target);
@@ -237,14 +247,20 @@ impl Workspace {
                 continue;
             }
 
-            let type_text = declaration.and_then(|declaration| declaration.value_type.clone()).or_else(|| {
-                let home = self.documents.get(&target.path)?;
-                let binding = name_at(home, target.start)?;
-                binding_type(home, binding).or_else(|| value_type(home, binding, &declarations))
-            });
-            let Some(type_name) = type_text.as_deref().and_then(type_head_name) else { continue };
+            let type_text = if let (Some(field), Some(receiver)) =
+                (declaration.filter(|d| d.kind == Kind::Field), receiver.as_deref())
+            {
+                self.member_value_type(&declarations, receiver, field)
+            } else {
+                declaration.and_then(|declaration| declaration.value_type.clone()).or_else(|| {
+                    let home = self.documents.get(&target.path)?;
+                    let binding = name_at(home, target.start)?;
+                    binding_type(home, binding).or_else(|| value_type(home, binding, &declarations))
+                })
+            };
+            let Some(type_name) = type_text.as_deref().and_then(type_path_head) else { continue };
             for type_declaration in declarations.iter().filter(|declaration| {
-                declaration.name == type_name
+                matches_type_path(type_name, &declaration.name, declaration.namespace.as_deref())
                     && matches!(declaration.kind, Kind::Struct | Kind::Enum | Kind::Trait | Kind::Service | Kind::Layer)
             }) {
                 if !found.contains(&type_declaration.target) {
@@ -675,21 +691,16 @@ impl Workspace {
             });
 
         if let Some(binding) = local {
-            // A value: follow its declared type through each field in the chain.
-            let Some(mut type_name) = type_of_binding(document, binding, &declarations) else {
+            let Some(receiver) = self.local_member_receiver(document, binding, rest, &declarations) else {
                 return vec![];
             };
-            for field in rest {
-                match field_type(&declarations, &type_name, field) {
-                    Some(t) => type_name = t,
-                    None => return vec![],
+            return members_of_type(&declarations, &receiver).into_iter().map(|member| {
+                let mut completion = as_completion(member);
+                if member.kind == Kind::Field {
+                    completion.detail = self.member_value_type(&declarations, &receiver, member);
                 }
-            }
-            return declarations
-                .iter()
-                .filter(|d| d.owner.as_deref() == Some(type_name.as_str()) && matches!(d.kind, Kind::Field | Kind::Method))
-                .map(as_completion)
-                .collect();
+                completion
+            }).collect();
         }
 
         let last = segments.last().expect("a path has a segment");
@@ -828,19 +839,12 @@ impl Workspace {
         // A member of a local value, such as `vm.heap.objs`, is found through the value's type.
         if segments.len() > 1 {
             if let Some(binding) = is_value_name(names[0]).then(|| find_local(document, names[0], segments[0])).flatten() {
-                let Some(mut type_name) = type_of_binding(document, binding, declarations) else {
+                let (last, middle) = segments[1..].split_last().expect("a member has a name");
+                let Some(receiver) = self.local_member_receiver(document, binding, middle, declarations) else {
                     return vec![];
                 };
-                let (last, middle) = segments[1..].split_last().expect("a member has a name");
-                for field in middle {
-                    match field_type(declarations, &type_name, field) {
-                        Some(next) => type_name = next,
-                        None => return vec![],
-                    }
-                }
-                return declarations
-                    .iter()
-                    .filter(|d| d.owner.as_deref() == Some(type_name.as_str()) && d.name == *last && matches!(d.kind, Kind::Field | Kind::Method))
+                return members_of_type(declarations, &receiver).into_iter()
+                    .filter(|d| d.name == *last)
                     .map(|d| d.target.clone())
                     .collect();
             }
@@ -867,6 +871,50 @@ impl Workspace {
                 .collect();
         }
         vec![]
+    }
+
+    /// Follow a local's type through its fields, retaining explicit type arguments.
+    fn local_member_receiver(&self, document: &Document, binding: Node, fields: &[&str], declarations: &[Declaration]) -> Option<String> {
+        let mut receiver = type_of_let(document, binding, declarations)?;
+        for name in fields {
+            let members = members_of_type(declarations, &receiver);
+            let mut fields = members.into_iter().filter(|member| member.kind == Kind::Field && member.name == *name);
+            let field = fields.next()?;
+            if fields.next().is_some() {
+                return None;
+            }
+            receiver = self.member_value_type(declarations, &receiver, field)?;
+        }
+        Some(receiver)
+    }
+
+    /// Substitute a field's bare type parameter with its explicit argument on the receiver.
+    fn member_value_type(&self, declarations: &[Declaration], receiver: &str, field: &Declaration) -> Option<String> {
+        let written = field.value_type.as_deref()?;
+        let Some((_, arguments)) = receiver.split_once('<') else { return Some(written.to_string()) };
+        let owner = field.owner.as_deref()?;
+        let Some(structure) = declarations.iter().find(|item| {
+            item.kind == Kind::Struct && item.name == owner && item.namespace == field.namespace
+        }) else { return Some(written.to_string()) };
+        let home = self.document(&structure.target.path)?;
+        let item = name_at(home, structure.target.start)?.parent()?;
+        let Some(parameters) = named_children(item).into_iter().find(|child| child.kind() == "type_parameters") else {
+            return Some(written.to_string());
+        };
+        let parameters: Vec<_> = named_children(parameters).into_iter()
+            .filter_map(|parameter| parameter.child_by_field_name("name")).collect();
+        let Some(index) = parameters.iter().position(|name| home.text_of(*name) == written.trim()) else {
+            return Some(written.to_string());
+        };
+        let arguments = arguments.trim_end().strip_suffix('>')?;
+        // Only substitute flat lists of named types. Nested applications and
+        // compound arguments need structured substitution to preserve meaning.
+        let arguments: Vec<_> = arguments.split([',', '\n'])
+            .map(str::trim).filter(|argument| !argument.is_empty()).collect();
+        if arguments.len() != parameters.len() || !arguments.iter().all(|argument| is_simple_type_path(argument)) {
+            return None;
+        }
+        Some(arguments[index].to_string())
     }
 
     pub(crate) fn document_declarations(&self, path: &Path) -> Vec<Declaration> {
@@ -1213,20 +1261,12 @@ fn binding_type(document: &Document, binding: Node) -> Option<String> {
     Some(document.text_of(typed).to_string())
 }
 
-/// The type name of a local binding, from its declaration or, for an untyped `let`, its value.
-fn type_of_binding(document: &Document, binding: Node, declarations: &[Declaration]) -> Option<String> {
-    binding_type(document, binding)
-        .or_else(|| value_type(document, binding, declarations))
-        .and_then(|t| base_type_name(&t))
-}
-
-/// The type name of `field` in the struct named `type_name`.
-fn field_type(declarations: &[Declaration], type_name: &str, field: &str) -> Option<String> {
-    declarations
-        .iter()
-        .find(|d| d.kind == Kind::Field && d.owner.as_deref() == Some(type_name) && d.name == field)
-        .and_then(|d| d.value_type.as_deref())
-        .and_then(base_type_name)
+fn members_of_type<'a>(declarations: &'a [Declaration], ty: &str) -> Vec<&'a Declaration> {
+    let Some(path) = type_path_head(ty) else { return vec![] };
+    declarations.iter().filter(|d| {
+        matches!(d.kind, Kind::Field | Kind::Method)
+            && d.owner.as_deref().is_some_and(|owner| matches_type_path(path, owner, d.namespace.as_deref()))
+    }).collect()
 }
 
 /// One line of whitespace-collapsed text.
@@ -1330,25 +1370,26 @@ fn value_type(document: &Document, binding: Node, declarations: &[Declaration]) 
     }
 }
 
-/// The name of the type a value has, for looking up its fields: `RunSpec` for `ps.RunSpec`.
-/// Slices, arrays, tuples and generic library types such as `Vec<str>` have no fields here.
-fn base_type_name(text: &str) -> Option<String> {
-    let text = text.trim().trim_start_matches("view ").trim();
-    if text.starts_with(['[', '(']) || text.contains('<') {
-        return None;
-    }
-    text.rsplit('.').next().map(str::to_string)
+fn is_simple_type_path(text: &str) -> bool {
+    text.split('.').all(|segment| {
+        let mut chars = strip_raw(segment).bytes();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    })
 }
 
-/// The declared type at the head of a type expression. Unlike `base_type_name`, this accepts
-/// generic workspace types because navigation can still find their declarations.
-fn type_head_name(text: &str) -> Option<String> {
+/// The nominal head of a type, retaining the namespace in a path like `ps.RunSpec<T>`.
+fn type_path_head(text: &str) -> Option<&str> {
     let text = text.trim().trim_start_matches("view ").trim();
-    if text.starts_with(['[', '(']) {
-        return None;
-    }
     let head = text.split('<').next()?.trim();
-    head.rsplit('.').next().filter(|name| !name.is_empty()).map(str::to_string)
+    is_simple_type_path(head).then_some(head)
+}
+
+fn matches_type_path(path: &str, name: &str, namespace: Option<&str>) -> bool {
+    match path.rsplit_once('.') {
+        Some((prefix, last)) => strip_raw(last) == name && namespace == Some(prefix),
+        None => strip_raw(path) == name,
+    }
 }
 
 /// A function's header without its body: `fn ok(rc: i32) needs { Sys } fails { Problem }`.
@@ -1850,6 +1891,28 @@ mod tests {
     fn completes_fields_and_methods_of_a_typed_local() {
         let main = "fn f(cfg: Config) {\n    cfg.|\n}\n";
         assert_eq!(completions(&[("model.blood", MODEL), ("main.blood", main)], "main.blood"), ["load:Method", "offline:Field", "root:Field"]);
+    }
+
+    #[test]
+    fn completes_fields_on_an_explicit_generic_local() {
+        let model = "struct Box<T> { value: T }\nstruct Item { label: str }\n";
+        let main = "fn read(box: Box<Item>) { box.| }\n";
+        let (workspace, offset) = marked(&[("model.blood", model), ("main.blood", main)], "main.blood");
+        assert_eq!(workspace.completions(Path::new("main.blood"), offset), [
+            Completion { label: "value".into(), kind: Kind::Field, detail: Some("Item".into()) }
+        ]);
+        let main = "fn read(box: Box<Item>) { box.value.| }\n";
+        assert_eq!(completions(&[("model.blood", model), ("main.blood", main)], "main.blood"), ["label:Field"]);
+    }
+
+    #[test]
+    fn navigates_to_the_substituted_type_of_a_generic_field() {
+        let model = "namespace model\nstruct Box<L, R> { left: L, right: R }\nstruct Item { label: str }\n";
+        let other = "namespace other\nstruct Item { other_label: str }\n";
+        let main = "fn read(box: model.Box<u64, model.Item>) { box.ri|ght }\n";
+        let files = [("model.blood", model), ("other.blood", other), ("main.blood", main)];
+        assert_eq!(definitions(&files, "main.blood"), ["model.blood:2:right"]);
+        assert_eq!(type_definitions(&files, "main.blood"), ["model.blood:3:Item"]);
     }
 
     #[test]
