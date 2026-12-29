@@ -7,7 +7,7 @@ mod folding;
 mod grammar;
 mod semantic;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -551,13 +551,27 @@ fn validate_rename(
     let temporary = std::env::temp_dir().join(format!("blood-language-server-rename-{}-{id}", std::process::id()));
     fs::create_dir(&temporary).map_err(|_| "Could not create a temporary workspace for rename validation.")?;
     let temporary = ValidationDirectory(temporary);
+    let mut staged_locks = HashSet::new();
     for (path, text) in workspace.documents_with_edits(edits) {
         let relative = path.strip_prefix(root).map_err(|_| "Rename would validate a file outside this workspace folder.")?;
         let destination = temporary.0.join(relative);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|_| "Could not stage the workspace for rename validation.")?;
         }
-        fs::write(destination, text).map_err(|_| "Could not stage the workspace for rename validation.")?;
+        fs::write(&destination, text).map_err(|_| "Could not stage the workspace for rename validation.")?;
+        if matches!(path.file_name().and_then(OsStr::to_str), Some("package.blood" | "workspace.blood")) {
+            let lock_path = path.with_file_name("package.lock");
+            if staged_locks.insert(lock_path.clone()) {
+                match fs::symlink_metadata(&lock_path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        fs::copy(lock_path, destination.with_file_name("package.lock"))
+                            .map_err(|_| "Could not stage package.lock for rename validation.")?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err("Could not read package.lock for rename validation."),
+                }
+            }
+        }
     }
     let database = temporary.0.join("compiler-db");
     let output = Command::new(executable)
@@ -752,13 +766,15 @@ mod tests {
         let source = ValidationDirectory(source.canonicalize().unwrap());
         let main = source.0.join("main.blood");
         fs::write(&main, "struct Config {}\nfn make() -> Config { Config {} }\n").unwrap();
+        fs::write(source.0.join("package.blood"), "Package { name: \"rename\" }\n").unwrap();
+        fs::write(source.0.join("package.lock"), "locked dependencies\n").unwrap();
         let mut workspace = Workspace::new();
         workspace.load_dir(&source.0);
         let offset = workspace.document(&main).unwrap().text.find("Config").unwrap();
         let rename = workspace.rename(&main, offset, "Settings").unwrap();
 
         let validator = source.0.join("validator.sh");
-        fs::write(&validator, "#!/bin/sh\ngrep -q Settings \"$5/main.blood\"\n").unwrap();
+        fs::write(&validator, "#!/bin/sh\ngrep -q Settings \"$5/main.blood\" && grep -qx 'locked dependencies' \"$5/package.lock\"\n").unwrap();
         let mut permissions = fs::metadata(&validator).unwrap().permissions();
         permissions.set_mode(0o700);
         fs::set_permissions(&validator, permissions).unwrap();
