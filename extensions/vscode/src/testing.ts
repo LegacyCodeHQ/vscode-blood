@@ -3,6 +3,7 @@ import { CancellationToken, CancellationTokenSource, Disposable, Location, Range
 import { continuousTests } from "./continuousTests";
 import { bloodExecutable, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { testProfileArgs } from "./testProfileArgs";
+import { formatTestTrace, type TestTrace } from "./testTrace";
 
 interface TestEntry {
   name: string;
@@ -12,7 +13,7 @@ interface TestEntry {
 interface Choice {
   name: string;
   refusal?: string;
-  observation?: {
+  observation?: TestTrace & {
     stop: string;
     detail?: string;
     stdout?: string;
@@ -26,6 +27,7 @@ interface Choice {
 interface TestReport {
   choices?: Choice[];
   exclusions?: { name: string; why: string }[];
+  refusals?: { name: string; why: string }[];
   message?: string;
 }
 
@@ -36,6 +38,13 @@ interface Case {
   token?: string;
 }
 
+interface RunOptions {
+  replay?: boolean;
+  trace?: boolean;
+  args?: readonly string[];
+  changedPaths?: ReadonlySet<string>;
+}
+
 function selectedCases(request: TestRunRequest, cases: Iterable<Case>): Case[] {
   const includes = (items: readonly TestItem[], item: TestItem): boolean =>
     items.some(candidate => candidate.id === item.id) || (item.parent !== undefined && includes(items, item.parent));
@@ -43,10 +52,11 @@ function selectedCases(request: TestRunRequest, cases: Iterable<Case>): Case[] {
     (!request.include || includes(request.include, item)) && !includes(request.exclude ?? [], item));
 }
 
-function reportCase(run: TestRun, test: Case, choice?: Choice): void {
+function reportCase(run: TestRun, test: Case, choice?: Choice, trace = false): void {
   const observation = choice?.observation;
   test.token = [observation?.reduced, observation?.original].find(token => token?.startsWith("bt1_"));
-  for (const text of [observation?.stdout, observation?.stderr, observation?.rerun]) {
+  for (const text of [observation?.stdout, observation?.stderr, observation?.rerun,
+    trace ? formatTestTrace(observation) : undefined]) {
     if (text) run.appendOutput(text.replace(/\r?\n/g, "\r\n") + "\r\n", undefined, test.item);
   }
   if (observation?.stop === "Complete") {
@@ -124,8 +134,8 @@ export function registerTesting(): Disposable {
   controller.resolveHandler = item => item ? undefined : discover();
   controller.refreshHandler = discover;
 
-  async function runTests(request: TestRunRequest, cancellation: CancellationToken, replay: boolean,
-    profileArgs: readonly string[] = [], changedPaths: ReadonlySet<string> = new Set()): Promise<void> {
+  async function runTests(request: TestRunRequest, cancellation: CancellationToken, options: RunOptions = {}): Promise<void> {
+    const { replay, trace, args: profileArgs = [], changedPaths = [] } = options;
     const run = controller.createTestRun(request);
     const abort = new AbortController();
     const listener = cancellation.onCancellationRequested(() => abort.abort());
@@ -140,7 +150,7 @@ export function registerTesting(): Disposable {
       const groups = new Map<string, Case[]>();
       for (const test of selected) {
         run.enqueued(test.item);
-        const key = replay ? test.item.id : test.root.toString();
+        const key = replay || trace ? test.item.id : test.root.toString();
         const group = groups.get(key) ?? [];
         group.push(test);
         groups.set(key, group);
@@ -162,11 +172,14 @@ export function registerTesting(): Disposable {
         }
         for (const test of group) run.started(test.item);
         try {
-          const args = replay ? ["--replay", token!] : [...profileArgs, "--exact", ...group.flatMap(test => ["-k", test.name])];
+          const selection = replay ? ["--replay", token!] : trace ? [group[0].name] :
+            ["--exact", ...group.flatMap(test => ["-k", test.name])];
+          const args = [...(trace ? ["--trace"] : []), ...profileArgs, ...selection];
           const report = JSON.parse(await runBlood(compiler, ["test", "--json", ...args], root.fsPath, abort.signal)) as TestReport;
           if (!report.choices) throw new Error(report.message || "Blood did not return test results.");
           const choices = new Map(report.choices.map(choice => [choice.name, choice]));
           const exclusions = new Map(report.exclusions?.map(exclusion => [exclusion.name, exclusion.why]));
+          const refusals = new Map(report.refusals?.map(refusal => [refusal.name, refusal.why]));
           for (const test of group) {
             const choice = choices.get(test.name);
             const reason = exclusions.get(test.name);
@@ -174,7 +187,7 @@ export function registerTesting(): Disposable {
               run.appendOutput(reason + "\r\n", undefined, test.item);
               run.skipped(test.item);
             } else {
-              reportCase(run, test, choice);
+              reportCase(run, test, choice ?? { name: test.name, refusal: refusals.get(test.name) }, trace);
             }
           }
         } catch (error) {
@@ -199,7 +212,7 @@ export function registerTesting(): Disposable {
     const session = continuousTests(async paths => {
       try {
         await discover();
-        if (!cancellation.token.isCancellationRequested) await runTests(request, cancellation.token, false, [], paths);
+        if (!cancellation.token.isCancellationRequested) await runTests(request, cancellation.token, { changedPaths: paths });
       } catch (error) {
         if (!cancellation.token.isCancellationRequested) void window.showErrorMessage(`Blood tests: ${String(error)}`);
       }
@@ -224,8 +237,8 @@ export function registerTesting(): Disposable {
   }
 
   controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) =>
-    request.continuous ? runContinuously(request, token) : runTests(request, token, false), true, undefined, true);
-  controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, true));
+    request.continuous ? runContinuously(request, token) : runTests(request, token), true, undefined, true);
+  controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, { replay: true }));
   const profiles = [
     { name: "Run Blood tests with seed", kind: "seed", value: "0", prompt: "Enter a Blood seed (unsigned 64-bit integer)." },
     { name: "Fuzz Blood tests", kind: "fuzz", value: "50", prompt: "Enter candidates per test or seconds, such as 30s." },
@@ -238,9 +251,22 @@ export function registerTesting(): Disposable {
         validateInput: input => testProfileArgs(kind, input) ? undefined : prompt,
       }, token);
       const args = input !== undefined && testProfileArgs(kind, input);
-      if (args && !token.isCancellationRequested) await runTests(request, token, false, args);
+      if (args && !token.isCancellationRequested) await runTests(request, token, { args });
     });
   }
+  controller.createRunProfile("Trace Blood test", TestRunProfileKind.Run, async (request, token) => {
+    if (!workspace.isTrusted || token.isCancellationRequested) return;
+    const seed = await window.showInputBox({
+      title: "Trace Blood test",
+      prompt: "Enter the seed for a seeded test. Leave blank for an unseeded test.",
+      validateInput: input => !input.trim() || testProfileArgs("seed", input) ? undefined : "Enter an unsigned 64-bit seed.",
+    }, token);
+    if (seed === undefined || token.isCancellationRequested) return;
+    const args = seed.trim() ? testProfileArgs("seed", seed) : [];
+    if (args) await runTests(request, token, { trace: true, args });
+  });
+  controller.createRunProfile("Trace Blood failure", TestRunProfileKind.Run, (request, token) =>
+    runTests(request, token, { replay: true, trace: true }));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const schedule = () => {
     // After the explorer has been opened, keep its view in sync with saved sources.
