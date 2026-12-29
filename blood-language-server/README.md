@@ -59,8 +59,9 @@ It indexes every `.blood` file in the workspace and supports:
   named arguments for fields declared directly as a type parameter. Nested
   type substitutions and compiler-wide type inference are outside this support.
 - Trait methods on concrete values: completion includes instance methods from
-  explicit, non-generic workspace impls. Go to Definition on a uniquely matched
-  trait dot call can navigate to its implementation body.
+  explicit, non-generic workspace impls, with the trait name, call signature,
+  and doc comments. Go to Definition on a uniquely matched trait dot call can
+  navigate to its implementation body.
 
 Blood has no imports, so names resolve across all files in the workspace.
 Members of a local value, such as `vm.heap.objs`, resolve through the declared

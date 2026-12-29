@@ -90,6 +90,8 @@ pub struct Completion {
     pub kind: Kind,
     /// A short description, such as a function's signature or a local's type.
     pub detail: Option<String>,
+    pub documentation: Option<String>,
+    pub origin: Option<String>,
 }
 
 /// An inferred type to display after a binding name.
@@ -677,13 +679,15 @@ impl Workspace {
             for binding in visible_locals(node, start) {
                 let label = strip_raw(document.text_of(binding)).to_string();
                 if label != "_" && seen.insert(label.clone()) {
-                    out.push(Completion { label, kind: Kind::Variable, detail: binding_type(document, binding) });
+                    out.push(Completion { label, kind: Kind::Variable, detail: binding_type(document, binding),
+                        documentation: None, origin: None });
                 }
             }
         }
         for declaration in self.declarations() {
             if declaration.owner.is_none() && seen.insert(declaration.name.clone()) {
-                out.push(Completion { label: declaration.name, kind: declaration.kind, detail: declaration.detail });
+                out.push(Completion { label: declaration.name, kind: declaration.kind, detail: declaration.detail,
+                    documentation: None, origin: None });
             }
         }
         out
@@ -704,6 +708,8 @@ impl Workspace {
             label: d.name.clone(),
             kind: if d.kind == Kind::ImplMethod { Kind::Method } else { d.kind },
             detail: d.detail.clone(),
+            documentation: None,
+            origin: None,
         };
 
         let root = document.tree.root_node();
@@ -724,6 +730,8 @@ impl Workspace {
                 let mut completion = as_completion(member);
                 if member.kind == Kind::Field {
                     completion.detail = self.member_value_type(&declarations, &receiver, member);
+                } else if member.kind == Kind::ImplMethod {
+                    self.describe_trait_completion(member, &declarations, &mut completion);
                 }
                 completion
             }).collect();
@@ -745,6 +753,42 @@ impl Workspace {
             .filter(|d| d.owner.is_none() && d.namespace.as_deref() == Some(namespace.as_str()))
             .map(as_completion)
             .collect()
+    }
+
+    fn describe_trait_completion(&self, member: &Declaration, declarations: &[Declaration], completion: &mut Completion) {
+        let Some([trait_target, operation_target]) = member.trait_origins.as_deref() else { return };
+        let Some(home) = self.document(&operation_target.path) else { return };
+        let Some(name) = name_at(home, operation_target.start) else { return };
+        let Some(operation) = name.parent().filter(|node| node.kind() == "fn_item") else { return };
+        let Some(params) = operation.child_by_field_name("parameters") else { return };
+        let arguments = named_children(params).into_iter()
+            .filter(|node| node.kind() == "parameter").skip(1)
+            .map(|param| one_line(home.text_of(param))).collect::<Vec<_>>().join(", ");
+        let generics = one_line(&home.text[name.end_byte()..params.start_byte()]);
+        let suffix = one_line(&home.text[params.end_byte()..operation.end_byte()]);
+        let suffix = suffix.trim_end_matches(';').trim_end();
+        let mut detail = format!("{}{generics}({arguments})", home.text_of(name));
+        if !suffix.is_empty() {
+            detail.push(' ');
+            detail.push_str(suffix);
+        }
+        completion.detail = Some(detail);
+
+        let docs = doc_comment(home, operation);
+        completion.documentation = if docs.is_empty() {
+            self.document(&member.target.path)
+                .and_then(|document| name_at(document, member.target.start)
+                    .and_then(|name| name.parent()).map(|item| doc_comment(document, item)))
+                .filter(|docs| !docs.is_empty())
+        } else {
+            Some(docs)
+        };
+        completion.origin = declarations.iter().find(|item| item.target == *trait_target).map(|item| {
+            match &item.namespace {
+                Some(namespace) => format!("{namespace}.{}", item.name),
+                None => item.name.clone(),
+            }
+        });
     }
 
     /// What the name at `offset` is, as Markdown: its signature or type in a Blood code block,
@@ -2073,6 +2117,18 @@ mod tests {
     }
 
     #[test]
+    fn trait_completion_shows_the_call_without_the_receiver() {
+        let api = "namespace model\nstruct Widget {}\ntrait Describe {\n    /// Describes the widget.\n    fn describe(value: Self, prefix: str) -> str;\n}\nimpl Describe for Widget { fn describe(value: Self, prefix: str) -> str { prefix } }\n";
+        let main = "fn read(widget: model.Widget) { widget.| }\n";
+        let (workspace, offset) = marked(&[("model.blood", api), ("main.blood", main)], "main.blood");
+        let items = workspace.completions(Path::new("main.blood"), offset);
+        let method = items.iter().find(|item| item.label == "describe").unwrap();
+        assert_eq!(method.detail.as_deref(), Some("describe(prefix: str) -> str"));
+        assert_eq!(method.documentation.as_deref(), Some("Describes the widget."));
+        assert_eq!(method.origin.as_deref(), Some("model.Describe"));
+    }
+
+    #[test]
     fn completes_trait_methods_for_the_concrete_receiver() {
         let model = "namespace model\nstruct Widget {}\nstruct Other {}\ntrait Describe { fn describe(value: Self) -> u64; fn make(id: u64) -> Self; }\ntrait OtherOnly { fn other_only(value: Self) -> u64; }\n";
         let implementations = "namespace model\nimpl Describe for Widget { fn describe(value: Self) -> u64 { 1u64 } fn make(id: u64) -> Self { Widget {} } }\nimpl OtherOnly for Other { fn other_only(value: Self) -> u64 { 2u64 } }\n";
@@ -2107,7 +2163,8 @@ mod tests {
         let main = "fn read(box: Box<Item>) { box.| }\n";
         let (workspace, offset) = marked(&[("model.blood", model), ("main.blood", main)], "main.blood");
         assert_eq!(workspace.completions(Path::new("main.blood"), offset), [
-            Completion { label: "value".into(), kind: Kind::Field, detail: Some("Item".into()) }
+            Completion { label: "value".into(), kind: Kind::Field, detail: Some("Item".into()),
+                documentation: None, origin: None }
         ]);
         let main = "fn read(box: Box<Item>) { box.value.| }\n";
         assert_eq!(completions(&[("model.blood", model), ("main.blood", main)], "main.blood"), ["label:Field"]);

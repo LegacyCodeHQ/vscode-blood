@@ -173,8 +173,11 @@ def probe_server(command, project, environment, standalone):
                     "position": position(answer_source, dot_call, len("config.")),
                 })["result"]
                 items = completion.get("items", []) if isinstance(completion, dict) else completion
-                if not any(item["label"] == "describe" and item["kind"] == 2 for item in items or []):
-                    raise AssertionError("trait method completion should include Describe's method")
+                method = next((item for item in items or [] if item["label"] == "describe"), {})
+                if (method.get("kind") != 2 or method.get("detail") != "describe() -> str"
+                        or method.get("labelDetails") != {"detail": "() -> str", "description": "compat.Describe"}
+                        or method.get("documentation") != "Returns a description of the value."):
+                    raise AssertionError(f"trait completion should include its call signature, trait, and docs: {method}")
                 targets = server.request("textDocument/definition", {
                     "textDocument": {"uri": answer_uri},
                     "position": position(answer_source, dot_call, len("config.d")),

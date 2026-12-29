@@ -22,7 +22,7 @@ use lsp_types::request::{
     SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, DocumentHighlight, Documentation, ImplementationProviderCapability,
+    CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionOptions, CompletionOptionsCompletionItem, CompletionParams, CompletionResponse, DocumentHighlight, Documentation, ImplementationProviderCapability,
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     ParameterInformation, ParameterLabel, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TypeDefinitionProviderCapability, Uri,
@@ -87,7 +87,11 @@ pub fn capabilities() -> ServerCapabilities {
         workspace_symbol_provider: Some(OneOf::Left(true)),
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
-        completion_provider: Some(CompletionOptions { trigger_characters: Some(vec![".".to_string()]), ..CompletionOptions::default() }),
+        completion_provider: Some(CompletionOptions {
+            trigger_characters: Some(vec![".".to_string()]),
+            completion_item: Some(CompletionOptionsCompletionItem { label_details_support: Some(true) }),
+            ..CompletionOptions::default()
+        }),
         signature_help_provider: Some(SignatureHelpOptions {
             trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
             retrigger_characters: Some(vec![",".to_string()]),
@@ -640,23 +644,33 @@ fn completions(workspace: &Workspace, params: CompletionParams) -> Vec<Completio
     workspace
         .completions(&path, offset)
         .into_iter()
-        .map(|c| CompletionItem {
-            kind: Some(match c.kind {
-                analysis::Kind::Variable => CompletionItemKind::VARIABLE,
-                analysis::Kind::Function => CompletionItemKind::FUNCTION,
-                analysis::Kind::Method | analysis::Kind::ImplMethod => CompletionItemKind::METHOD,
-                analysis::Kind::Struct => CompletionItemKind::STRUCT,
-                analysis::Kind::Enum => CompletionItemKind::ENUM,
-                analysis::Kind::Trait => CompletionItemKind::INTERFACE,
-                analysis::Kind::EnumMember => CompletionItemKind::ENUM_MEMBER,
-                analysis::Kind::Constant => CompletionItemKind::CONSTANT,
-                analysis::Kind::Service => CompletionItemKind::INTERFACE,
-                analysis::Kind::Layer => CompletionItemKind::CLASS,
-                analysis::Kind::Field => CompletionItemKind::FIELD,
-            }),
-            detail: c.detail,
-            label: c.label,
-            ..CompletionItem::default()
+        .map(|c| {
+            let label_details = c.origin.map(|description| {
+                let detail = c.detail.as_deref()
+                    .and_then(|signature| signature.strip_prefix("r#").unwrap_or(signature).strip_prefix(&c.label))
+                    .map(str::to_string);
+                CompletionItemLabelDetails { description: Some(description), detail }
+            });
+            CompletionItem {
+                kind: Some(match c.kind {
+                    analysis::Kind::Variable => CompletionItemKind::VARIABLE,
+                    analysis::Kind::Function => CompletionItemKind::FUNCTION,
+                    analysis::Kind::Method | analysis::Kind::ImplMethod => CompletionItemKind::METHOD,
+                    analysis::Kind::Struct => CompletionItemKind::STRUCT,
+                    analysis::Kind::Enum => CompletionItemKind::ENUM,
+                    analysis::Kind::Trait => CompletionItemKind::INTERFACE,
+                    analysis::Kind::EnumMember => CompletionItemKind::ENUM_MEMBER,
+                    analysis::Kind::Constant => CompletionItemKind::CONSTANT,
+                    analysis::Kind::Service => CompletionItemKind::INTERFACE,
+                    analysis::Kind::Layer => CompletionItemKind::CLASS,
+                    analysis::Kind::Field => CompletionItemKind::FIELD,
+                }),
+                detail: c.detail,
+                documentation: c.documentation.map(Documentation::String),
+                label_details,
+                label: c.label,
+                ..CompletionItem::default()
+            }
         })
         .collect()
 }

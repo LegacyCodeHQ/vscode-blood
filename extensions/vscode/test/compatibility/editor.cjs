@@ -91,6 +91,14 @@ exports.run = async function () {
       answer.uri, at(answer, 'Describe {', 2));
     assert(landsOn(implementations, answer, 'Config {\n    fn describe'), 'Describe implementation missing');
 
+    const methods = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',
+      answer.uri, at(answer, 'config.describe()', 'config.'.length));
+    const describe = methods.items.find(item => (item.label.label || item.label) === 'describe');
+    assert.equal(describe?.detail, 'describe() -> str');
+    assert.equal(describe?.label.detail, '() -> str');
+    assert.equal(describe?.label.description, 'compat.Describe');
+    assert.equal(describe?.documentation, 'Returns a description of the value.');
+
     for (const [document, position, name, expected] of [
       [main, at(main, 'config.value', 'config.'.length), 'amount', 'amount: value'],
       [answer, at(answer, 'wrap_config(value', 'wrap_config('.length), 'input', 'value: input'],
@@ -113,7 +121,7 @@ exports.run = async function () {
     const after = await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens', main.uri);
     assert(after.data.length > 0);
     const outdentedOnType = await checkIndentation(root);
-    verified += ', plus references, completion, semantic tokens, inlay hints, signature help, type definitions, implementations, shorthand rename, and block reindentation';
+    verified += ', plus references, completion with trait documentation, semantic tokens, inlay hints, signature help, type definitions, implementations, shorthand rename, and block reindentation';
     if (!outdentedOnType) note = ' The typed closing brace required Reindent Lines.';
   }
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';

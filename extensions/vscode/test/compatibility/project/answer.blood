@@ -10,6 +10,7 @@ struct Config {
 }
 
 trait Describe {
+    /// Returns a description of the value.
     fn describe(value: Self) -> str;
 }
 
