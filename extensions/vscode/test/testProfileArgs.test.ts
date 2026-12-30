@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { testProfileArgs } from "../src/testProfileArgs";
+import { fixedTestProfiles, testProfileArgs } from "../src/testProfileArgs";
+
+test("offers optimized and guard-page runs with separate Blood test flags", () => {
+  expect(fixedTestProfiles).toContainEqual({ name: "Run Optimized", args: ["--release"] });
+  expect(fixedTestProfiles).toContainEqual({ name: "Run with Guard Pages", args: ["--guard"] });
+});
 
 test("accepts a Blood u64 seed without losing precision", () => {
   expect(testProfileArgs("seed", " 0 ")).toEqual(["--seed", "0"]);

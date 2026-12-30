@@ -57,6 +57,8 @@ is installed somewhere outside PATH.
 Use **Run Blood tests with seed** to reproduce a test with a specific integer
 seed. **Fuzz Blood tests** searches eligible tape-based tests with a candidate
 count or a time budget such as `30s` per test.
+Choose **Run Optimized** for a release-mode test run or **Run with Guard
+Pages** to enable guard-page checks in native tests.
 Turn on **Continuous Run** in Testing to rerun selected tests that can reach
 the saved Blood files, including through indirect calls. Saves that leave
 Blood's evaluated project unchanged skip the run. If Blood cannot determine

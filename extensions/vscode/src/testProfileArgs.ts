@@ -1,3 +1,8 @@
+export const fixedTestProfiles = [
+  { name: "Run Optimized", args: ["--release"] },
+  { name: "Run with Guard Pages", args: ["--guard"] },
+] as const;
+
 export function testProfileArgs(profile: "seed" | "fuzz", input: string): string[] | undefined {
   const value = input.trim();
   const match = /^(\d{1,20})(s?)$/.exec(value);

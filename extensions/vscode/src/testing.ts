@@ -6,7 +6,7 @@ import { debugBloodTest } from "./debug";
 import { supportsTestExport } from "./debugTest";
 import { reachingTarget, reachingTestNames } from "./reachingTests";
 import { bloodExecutable, bloodProject, bloodSourceFiles, projectRoots, runBlood, saveBloodProject } from "./toolchain";
-import { testProfileArgs } from "./testProfileArgs";
+import { fixedTestProfiles, testProfileArgs } from "./testProfileArgs";
 import { formatTestTrace, type TestTrace } from "./testTrace";
 
 interface TestEntry {
@@ -410,6 +410,9 @@ export function registerTesting(): Disposable {
   controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) =>
     request.continuous ? runContinuously(request, token) : runTests(request, token), true, undefined, true);
   controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, { replay: true }));
+  for (const { name, args } of fixedTestProfiles) {
+    controller.createRunProfile(name, TestRunProfileKind.Run, (request, token) => runTests(request, token, { args }));
+  }
   const profiles = [
     { name: "Run Blood tests with seed", kind: "seed", value: "0", prompt: "Enter a Blood seed (unsigned 64-bit integer)." },
     { name: "Fuzz Blood tests", kind: "fuzz", value: "50", prompt: "Enter candidates per test or seconds, such as 30s." },
