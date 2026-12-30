@@ -183,6 +183,7 @@ struct FileIndex {
     declarations: Vec<Declaration>,
     implementations: Vec<IndexedImpl>,
     has_implementations: bool,
+    has_syntax_errors: bool,
     fingerprint: u64,
 }
 
@@ -196,8 +197,32 @@ impl FileIndex {
         let implementations = items.into_iter().filter(|item| item.kind() == "impl_item")
             .filter_map(|item| index_impl(path, document, item, &namespace)).collect();
         Self {
-            declarations, implementations, has_implementations, fingerprint: fingerprint(&document.text),
+            declarations, implementations, has_implementations,
+            has_syntax_errors: document.tree.root_node().has_error(),
+            fingerprint: fingerprint(&document.text),
         }
+    }
+}
+
+struct DeclarationIndex {
+    items: Vec<Declaration>,
+    by_name: OnceCell<HashMap<String, Vec<usize>>>,
+}
+
+impl DeclarationIndex {
+    fn named(&self, name: &str) -> impl Iterator<Item = &Declaration> {
+        let by_name = self.by_name.get_or_init(|| {
+            let mut by_name = HashMap::<String, Vec<usize>>::new();
+            for (position, declaration) in self.items.iter().enumerate() {
+                if let Some(positions) = by_name.get_mut(&declaration.name) {
+                    positions.push(position);
+                } else {
+                    by_name.insert(declaration.name.clone(), vec![position]);
+                }
+            }
+            by_name
+        });
+        by_name.get(name).into_iter().flatten().map(|&position| &self.items[position])
     }
 }
 
@@ -218,7 +243,7 @@ fn fingerprint(text: &str) -> u64 {
 pub struct Workspace {
     open: HashMap<PathBuf, Arc<Document>>,
     index: HashMap<PathBuf, FileIndex>,
-    declarations: OnceCell<Vec<Declaration>>,
+    declarations: OnceCell<DeclarationIndex>,
     roots: Vec<PathBuf>,
     read: Box<dyn Fn(&Path) -> Option<String>>,
 }
@@ -303,13 +328,24 @@ impl Workspace {
     fn with_document_containing<R>(
         &self, path: &Path, name: &str, replacement: Option<&str>, f: impl FnOnce(&Document) -> R,
     ) -> Result<Option<R>, &'static str> {
-        let contains = |text: &str| text.contains(name) || replacement.is_some_and(|name| text.contains(name));
+        let indexed = &self.index[path];
+        let contains = |text: &str| {
+            let has_name = |name| {
+                // In a recovered syntax tree the parser can split malformed tokens.
+                if indexed.has_syntax_errors {
+                    text.contains(name)
+                } else {
+                    contains_identifier(text, name)
+                }
+            };
+            has_name(name) || replacement.is_some_and(has_name)
+        };
         if let Some(document) = self.open.get(path) {
             return Ok(contains(&document.text).then(|| f(document)));
         }
         let text = (self.read)(path).ok_or("A closed workspace file could not be read. Restore access and retry the rename.")?;
         let has_name = contains(&text);
-        if (has_name || replacement.is_some()) && !self.matches_index(path, &text) {
+        if (has_name || replacement.is_some()) && indexed.fingerprint != fingerprint(&text) {
             return Err("A closed workspace file changed on disk. Open it and retry the rename.");
         }
         Ok(has_name.then(|| f(&Document::parse(text))))
@@ -1169,10 +1205,10 @@ impl Workspace {
         }
         let (last, prefix) = segments.split_last().expect("a name has a segment");
         let owner = prefix.last();
+        let index = self.declaration_index();
         let members: Vec<Target> = match owner {
-            Some(owner) => declarations
-                .iter()
-                .filter(|d| d.owner.as_deref() == Some(*owner) && d.name == *last && d.kind != Kind::ImplMethod)
+            Some(owner) => index.named(last)
+                .filter(|d| d.owner.as_deref() == Some(*owner) && d.kind != Kind::ImplMethod)
                 .map(|d| d.target.clone())
                 .collect(),
             None => vec![],
@@ -1182,9 +1218,8 @@ impl Workspace {
         }
         // A plain name, or one reached through a namespace such as `ps.failure`.
         if owner.is_none_or(|o| o.starts_with(|c: char| c.is_ascii_lowercase())) {
-            return declarations
-                .iter()
-                .filter(|d| d.owner.is_none() && d.name == *last)
+            return index.named(last)
+                .filter(|d| d.owner.is_none())
                 .map(|d| d.target.clone())
                 .collect();
         }
@@ -1243,6 +1278,10 @@ impl Workspace {
     }
 
     pub(crate) fn declarations(&self) -> &[Declaration] {
+        &self.declaration_index().items
+    }
+
+    fn declaration_index(&self) -> &DeclarationIndex {
         self.declarations.get_or_init(|| {
             let mut declarations: Vec<_> = self.index.values().flat_map(|file| &file.declarations).cloned().collect();
             let mut nominals: HashMap<&str, Vec<&Declaration>> = HashMap::new();
@@ -1272,9 +1311,19 @@ impl Workspace {
                 }
             }
             declarations.extend(methods);
-            declarations
+            DeclarationIndex { items: declarations, by_name: OnceCell::new() }
         })
     }
+}
+
+fn contains_identifier(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let identifier_byte = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    text.match_indices(name).any(|(start, matched)| {
+        let before = start.checked_sub(1).and_then(|index| bytes.get(index));
+        let after = bytes.get(start + matched.len());
+        !before.is_some_and(identifier_byte) && !after.is_some_and(identifier_byte)
+    })
 }
 
 fn collect_source_paths(root: &Path, hidden: bool, paths: &mut Vec<PathBuf>) {
@@ -2121,6 +2170,14 @@ mod tests {
         assert!(w.open.is_empty());
         let names: Vec<_> = w.declarations().iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["saved"]);
+    }
+
+    #[test]
+    fn reference_prefilter_keeps_raw_and_qualified_names() {
+        assert!(contains_identifier("parse(source)", "parse"));
+        assert!(contains_identifier("blood.parse(source)", "parse"));
+        assert!(contains_identifier("blood.r#parse(source)", "parse"));
+        assert!(!contains_identifier("parse_scoped(source); reparse(source); parse2(source)", "parse"));
     }
 
     #[test]
