@@ -5,11 +5,11 @@
 //! (parameters, `let` bindings, loop and pattern bindings) are resolved by walking up the tree.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use tree_sitter::{Node, Parser, Tree};
@@ -248,6 +248,22 @@ pub struct Workspace {
     read: Box<dyn Fn(&Path) -> Option<String>>,
 }
 
+#[derive(Default)]
+pub(crate) struct WorkspaceIndex {
+    files: HashMap<PathBuf, FileIndex>,
+}
+
+pub(crate) struct StartupScan {
+    pub(crate) result: crossbeam_channel::Receiver<WorkspaceIndex>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for StartupScan {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 enum UseScope<'a> {
     Document,
     Workspace,
@@ -292,6 +308,7 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.index.len()
     }
@@ -351,46 +368,49 @@ impl Workspace {
         Ok(has_name.then(|| f(&Document::parse(text))))
     }
 
+    pub(crate) fn start_scan(
+        &mut self,
+        roots: Vec<PathBuf>,
+        scan: impl FnOnce(Vec<PathBuf>, &AtomicBool) -> WorkspaceIndex + Send + 'static,
+    ) -> Option<StartupScan> {
+        if roots.is_empty() {
+            return None;
+        }
+        self.roots = roots.clone();
+        let (output, result) = crossbeam_channel::bounded(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        thread::spawn(move || {
+            let index = scan(roots, &worker_cancelled);
+            let _ = output.send(index);
+        });
+        Some(StartupScan { result, cancelled })
+    }
+
+    pub(crate) fn finish_scan(&mut self, index: WorkspaceIndex, touched: &HashSet<PathBuf>) {
+        // The disk scan may have read earlier versions of files the editor touched.
+        self.index.extend(index.files.into_iter().filter(|(path, _)| !touched.contains(path)));
+        self.declarations.take();
+        for root in &self.roots {
+            let files = self.index.keys().filter(|path| path.starts_with(root)).count();
+            eprintln!("indexed {} ({files} files)", root.display());
+        }
+    }
+
     /// Loads every `.blood` file under `root`, skipping hidden folders and build output.
+    #[cfg(test)]
     pub fn load_dir(&mut self, root: &Path) {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         self.roots.push(root.clone());
-        self.load(&root, false);
+        let index = WorkspaceIndex::scan(vec![root], &AtomicBool::new(false));
+        self.finish_scan(index, &HashSet::new());
     }
 
     #[cfg(test)]
     fn load_dir_including_hidden(&mut self, root: &Path) {
-        self.load(root, true);
-    }
-
-    fn load(&mut self, root: &Path, hidden: bool) {
-        let mut paths = Vec::new();
-        collect_source_paths(root, hidden, &mut paths);
-
-        // Limit the number of live syntax trees, even on hosts with many cores.
-        let workers = thread::available_parallelism().map_or(1, |count| count.get())
-            .min(4).min(paths.len());
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
-                let mut parser = Document::parser();
-                let mut indexed = Vec::new();
-                while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Ok(text) = fs::read_to_string(path) {
-                        let document = Document::parse_with(&mut parser, text);
-                        indexed.push((path, FileIndex::new(path, &document)));
-                    }
-                }
-                indexed
-            })).collect();
-            for worker in workers {
-                for (path, index) in worker.join().expect("source indexing worker completes") {
-                    self.open.remove(path);
-                    self.index.insert(path.clone(), index);
-                }
-            }
-        });
-        self.declarations.take();
+        let mut index = WorkspaceIndex::default();
+        index.scan_dir(root, true, &AtomicBool::new(false));
+        self.finish_scan(index, &HashSet::new());
     }
 
     /// Where the name at `offset` in `path` is declared.
@@ -1326,9 +1346,52 @@ fn contains_identifier(text: &str, name: &str) -> bool {
     })
 }
 
-fn collect_source_paths(root: &Path, hidden: bool, paths: &mut Vec<PathBuf>) {
+impl WorkspaceIndex {
+    pub(crate) fn scan(roots: Vec<PathBuf>, cancelled: &AtomicBool) -> Self {
+        let mut index = Self::default();
+        for root in roots {
+            index.scan_dir(&root, false, cancelled);
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        index
+    }
+
+    fn scan_dir(&mut self, root: &Path, hidden: bool, cancelled: &AtomicBool) {
+        let mut paths = Vec::new();
+        collect_source_paths(root, hidden, cancelled, &mut paths);
+        // Limit the number of live syntax trees, even on hosts with many cores.
+        let workers = thread::available_parallelism().map_or(1, |count| count.get())
+            .min(4).min(paths.len());
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
+                let mut parser = Document::parser();
+                let mut indexed = Vec::new();
+                while !cancelled.load(Ordering::Relaxed)
+                    && let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    if let Ok(text) = fs::read_to_string(path) {
+                        let document = Document::parse_with(&mut parser, text);
+                        indexed.push((path.clone(), FileIndex::new(path, &document)));
+                    }
+                }
+                indexed
+            })).collect();
+            for worker in workers {
+                self.files.extend(worker.join().expect("source indexing worker completes"));
+            }
+        });
+    }
+}
+
+fn collect_source_paths(root: &Path, hidden: bool, cancelled: &AtomicBool, paths: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(root) else { return };
     for entry in entries.flatten() {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if (name.starts_with('.') && !hidden) || matches!(name.as_ref(), ".git" | "node_modules" | "target") {
@@ -1336,7 +1399,7 @@ fn collect_source_paths(root: &Path, hidden: bool, paths: &mut Vec<PathBuf>) {
         }
         let path = entry.path();
         if path.is_dir() {
-            collect_source_paths(&path, hidden, paths);
+            collect_source_paths(&path, hidden, cancelled, paths);
         } else if name.ends_with(".blood") {
             paths.push(path);
         }

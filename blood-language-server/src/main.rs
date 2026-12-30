@@ -8,17 +8,17 @@ mod grammar;
 mod semantic;
 mod type_probe;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lsp_server::{Connection, Message, Notification, Request, Response};
-use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
+use lsp_types::notification::{Cancel, DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _};
 use lsp_types::request::{
     CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, GotoImplementation, GotoTypeDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename, Request as _,
     SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
@@ -26,7 +26,7 @@ use lsp_types::request::{
 use lsp_types::{
     CodeActionKind, CodeActionOptions, CodeActionParams, CodeActionProviderCapability, CodeActionTriggerKind, DidCloseTextDocumentParams,
     CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionOptions, CompletionOptionsCompletionItem, CompletionParams, CompletionResponse, DocumentHighlight, Documentation, ImplementationProviderCapability,
-    DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
+    DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, NumberOrString, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     ParameterInformation, ParameterLabel, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TypeDefinitionProviderCapability, Uri,
     DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, WorkspaceSymbolParams,
@@ -34,7 +34,7 @@ use lsp_types::{
     TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncOptions, TextEdit, WorkspaceEdit,
 };
 
-use analysis::Workspace;
+use analysis::{Workspace, WorkspaceIndex};
 use compiler::Compiler;
 use semantic::Highlights;
 
@@ -122,8 +122,21 @@ pub fn capabilities() -> ServerCapabilities {
 
 /// Runs the server on `connection` until the client asks it to shut down.
 fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<dyn Error + Sync + Send>> {
+    serve_with_indexer(connection, executable, WorkspaceIndex::scan)
+}
+
+fn serve_with_indexer(
+    connection: Connection,
+    executable: Option<&OsStr>,
+    indexer: impl FnOnce(Vec<PathBuf>, &AtomicBool) -> WorkspaceIndex + Send + 'static,
+) -> Result<(), Box<dyn Error + Sync + Send>> {
     let capabilities = serde_json::to_value(capabilities())?;
     let params: InitializeParams = serde_json::from_value(connection.initialize(capabilities)?)?;
+    let mut workspace = Workspace::new();
+    let mut indexing = workspace.start_scan(workspace_roots(&params), indexer);
+    let mut index_results = indexing.as_ref().map_or_else(crossbeam_channel::never, |scan| scan.result.clone());
+    let mut touched = HashSet::new();
+    let mut deferred = VecDeque::<(Request, u64)>::new();
     let compiler_executable = executable.map(OsStr::to_os_string);
     let mut compiler = compiler_executable.as_deref().and_then(|executable| match Compiler::start(executable, &params) {
         Ok(compiler) => Some(compiler),
@@ -147,87 +160,105 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
     let confirm_edits = workspace_edit.is_some_and(|edit| edit.change_annotation_support.is_some())
         && params.capabilities.text_document.as_ref().and_then(|doc| doc.code_action.as_ref())
             .and_then(|action| action.honors_change_annotations).unwrap_or(false);
-    let mut workspace = Workspace::new();
     let (probe_output, probes) = crossbeam_channel::unbounded::<Option<String>>();
     let mut pending_probe: Option<PendingTypeProbe> = None;
     let mut inferred_types = HashMap::new();
     let mut workspace_revision = 0;
     let colors = Highlights::new();
-    for root in workspace_roots(&params) {
-        workspace.load_dir(&root);
-        // Editors show a server's stderr in their language server logs.
-        eprintln!("indexed {} ({} files)", root.display(), workspace.len());
-    }
 
     loop {
-        let message = crossbeam_channel::select! {
-            recv(connection.receiver) -> message => match message {
-                Ok(message) => message,
-                Err(_) => break,
-            },
-            recv(compiler_messages) -> message => {
-                match message {
-                    Ok(Message::Notification(notification)) => {
-                        if let Some(diagnostics) = compiler.as_mut().and_then(|compiler| compiler.diagnostics(notification)) {
-                            connection.sender.send(diagnostics.into())?;
-                        }
-                    }
-                    Ok(Message::Response(response)) => {
-                        if let Some(response) = compiler.as_mut().and_then(|compiler| compiler.navigation_response(response)) {
-                            connection.sender.send(response.into())?;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        if let Some(mut stopped) = compiler.take() {
-                            for notification in stopped.clear_diagnostics() {
-                                connection.sender.send(notification.into())?;
+        // Process waiting document changes and cancellations before replaying startup requests.
+        let message = if indexing.is_none() && !deferred.is_empty() && connection.receiver.is_empty() {
+            let (request, revision) = deferred.pop_front().expect("a deferred request is ready");
+            if revision != workspace_revision && request.method != WorkspaceSymbolRequest::METHOD {
+                connection.sender.send(Response::new_err(request.id, lsp_server::ErrorCode::ContentModified as i32,
+                    "The workspace changed while indexing. Retry the request.".into()).into())?;
+                continue;
+            }
+            Message::Request(request)
+        } else {
+            crossbeam_channel::select! {
+                recv(connection.receiver) -> message => match message {
+                    Ok(message) => message,
+                    Err(_) => break,
+                },
+                recv(index_results) -> result => {
+                    workspace.finish_scan(result?, &touched);
+                    touched.clear();
+                    indexing = None;
+                    index_results = crossbeam_channel::never();
+                    continue;
+                }
+                recv(compiler_messages) -> message => {
+                    match message {
+                        Ok(Message::Notification(notification)) => {
+                            if let Some(diagnostics) = compiler.as_mut().and_then(|compiler| compiler.diagnostics(notification)) {
+                                connection.sender.send(diagnostics.into())?;
                             }
-                            for response in stopped.remaining_navigation() {
+                        }
+                        Ok(Message::Response(response)) => {
+                            if let Some(response) = compiler.as_mut().and_then(|compiler| compiler.navigation_response(response)) {
                                 connection.sender.send(response.into())?;
                             }
                         }
-                        compiler_messages = crossbeam_channel::never();
-                        navigation_clock = crossbeam_channel::never();
+                        Ok(_) => {}
+                        Err(_) => {
+                            if let Some(mut stopped) = compiler.take() {
+                                for notification in stopped.clear_diagnostics() {
+                                    connection.sender.send(notification.into())?;
+                                }
+                                for response in stopped.remaining_navigation() {
+                                    connection.sender.send(response.into())?;
+                                }
+                            }
+                            compiler_messages = crossbeam_channel::never();
+                            navigation_clock = crossbeam_channel::never();
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            recv(navigation_clock) -> _ => {
-                if let Some(compiler) = compiler.as_mut() {
-                    for response in compiler.expired_navigation() {
-                        connection.sender.send(response.into())?;
+                recv(navigation_clock) -> _ => {
+                    if let Some(compiler) = compiler.as_mut() {
+                        for response in compiler.expired_navigation() {
+                            connection.sender.send(response.into())?;
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            recv(probes) -> result => {
-                if let (Ok(ty), Some(PendingTypeProbe { revision, binding, request, fallback })) = (result, pending_probe.take()) {
-                    let reply = if revision == workspace_revision {
-                        if let Some(ty) = ty {
-                            let reply = inferred_response(&workspace, &request, &binding, &ty, fallback);
-                            inferred_types.insert(binding, ty);
-                            reply
-                        } else if request.method == HoverRequest::METHOD && let Some(compiler) = compiler.as_mut() {
-                            match compiler.navigate(request, fallback, vec![]) {
-                                Ok(()) => continue,
-                                Err(fallback) => fallback,
+                recv(probes) -> result => {
+                    if let (Ok(ty), Some(PendingTypeProbe { revision, binding, request, fallback })) = (result, pending_probe.take()) {
+                        let reply = if revision == workspace_revision {
+                            if let Some(ty) = ty {
+                                let reply = inferred_response(&workspace, &request, &binding, &ty, fallback);
+                                inferred_types.insert(binding, ty);
+                                reply
+                            } else if request.method == HoverRequest::METHOD && let Some(compiler) = compiler.as_mut() {
+                                match compiler.navigate(request, fallback, vec![]) {
+                                    Ok(()) => continue,
+                                    Err(fallback) => fallback,
+                                }
+                            } else {
+                                fallback
                             }
                         } else {
-                            fallback
-                        }
-                    } else {
-                        Response::new_ok(fallback.id, serde_json::Value::Null)
-                    };
-                    connection.sender.send(reply.into())?;
+                            Response::new_ok(fallback.id, serde_json::Value::Null)
+                        };
+                        connection.sender.send(reply.into())?;
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         match message {
             Message::Request(request) => {
                 if connection.handle_shutdown(&request)? {
                     return Ok(());
+                }
+                if indexing.is_some() && matches!(request.method.as_str(), References::METHOD | Rename::METHOD
+                    | PrepareRenameRequest::METHOD | WorkspaceSymbolRequest::METHOD | GotoImplementation::METHOD)
+                {
+                    deferred.push_back((request, workspace_revision));
+                    continue;
                 }
                 if request.method == CodeActionRequest::METHOD {
                     let actions = serde_json::from_value::<CodeActionParams>(request.params).ok()
@@ -239,7 +270,9 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                             let document = workspace.document(&path)?;
                             let invoked = params.context.trigger_kind == Some(CodeActionTriggerKind::INVOKED);
                             let mut actions = effect_fix::actions(&document, batch, params);
-                            if let Some(executable) = compiler_executable.as_deref().filter(|_| invoked && confirm_edits) {
+                            if let Some(executable) = compiler_executable.as_deref()
+                                .filter(|_| invoked && confirm_edits && indexing.is_none())
+                            {
                                 let propagated: Vec<_> = actions.iter().filter_map(|action| {
                                     let diagnostic = action.diagnostics.as_ref()?.first()?;
                                     effect_fix::propagate(&workspace, &path, diagnostic, executable)
@@ -252,7 +285,14 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                     continue;
                 }
                 if !matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD | Completion::METHOD) {
+                    let retry = (indexing.is_some()
+                        && matches!(request.method.as_str(), GotoTypeDefinition::METHOD | SignatureHelpRequest::METHOD))
+                        .then(|| request.clone());
                     let response = handle_request(&workspace, &colors, request, versioned_edits, compiler_executable.as_deref());
+                    if let Some(request) = retry && response.response_result.as_ref().is_ok_and(serde_json::Value::is_null) {
+                        deferred.push_back((request, workspace_revision));
+                        continue;
+                    }
                     connection.sender.send(response.into())?;
                     continue;
                 }
@@ -266,6 +306,10 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 if let Some(executable) = compiler_executable.as_ref()
                     && let Some(probe) = expression_type_probe(&workspace, &request)
                 {
+                    if indexing.is_some() {
+                        deferred.push_back((request, workspace_revision));
+                        continue;
+                    }
                     if let Some(ty) = inferred_types.get(&probe.binding) {
                         connection.sender.send(inferred_response(&workspace, &request, &probe.binding, ty, response).into())?;
                         continue;
@@ -285,6 +329,16 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                         continue;
                     }
                 }
+                if indexing.is_some() {
+                    if matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD)
+                        && response.response_result.as_ref().is_ok_and(serde_json::Value::is_null)
+                    {
+                        deferred.push_back((request, workspace_revision));
+                    } else {
+                        connection.sender.send(response.into())?;
+                    }
+                    continue;
+                }
                 let response = if matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD)
                     && let Some(compiler) = compiler.as_mut()
                 {
@@ -298,6 +352,20 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 connection.sender.send(Message::Response(response))?;
             }
             Message::Notification(notification) => {
+                if notification.method == Cancel::METHOD
+                    && let Ok(params) = serde_json::from_value::<lsp_types::CancelParams>(notification.params.clone())
+                {
+                    let id = match params.id {
+                        NumberOrString::Number(id) => id.into(),
+                        NumberOrString::String(id) => id.into(),
+                    };
+                    if let Some(position) = deferred.iter().position(|(request, _)| request.id == id) {
+                        deferred.remove(position);
+                        connection.sender.send(Response::new_err(id, lsp_server::ErrorCode::RequestCanceled as i32,
+                            "Request cancelled while waiting for workspace indexing.".into()).into())?;
+                    }
+                    continue;
+                }
                 if matches!(notification.method.as_str(),
                     DidOpenTextDocument::METHOD | DidChangeTextDocument::METHOD |
                     DidSaveTextDocument::METHOD | DidCloseTextDocument::METHOD)
@@ -313,7 +381,9 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                         let _ = compiler.send(notification.clone());
                     }
                 }
-                handle_notification(&mut workspace, notification);
+                if let Some(path) = handle_notification(&mut workspace, notification) && indexing.is_some() {
+                    touched.insert(path);
+                }
             }
             Message::Response(_) => {}
         }
@@ -833,33 +903,32 @@ fn completions(workspace: &Workspace, params: CompletionParams, receiver: Option
         .collect()
 }
 
-fn handle_notification(workspace: &mut Workspace, notification: Notification) {
-    match notification.method.as_str() {
+fn handle_notification(workspace: &mut Workspace, notification: Notification) -> Option<PathBuf> {
+    let path = match notification.method.as_str() {
         DidOpenTextDocument::METHOD => {
-            if let Ok(params) = serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(notification.params) {
-                if let Some(path) = path_of(&params.text_document.uri) {
-                    workspace.set_open(path, params.text_document.text, params.text_document.version);
-                }
-            }
+            let params: lsp_types::DidOpenTextDocumentParams = serde_json::from_value(notification.params).ok()?;
+            let path = path_of(&params.text_document.uri)?;
+            workspace.set_open(path.clone(), params.text_document.text, params.text_document.version);
+            path
         }
         DidChangeTextDocument::METHOD => {
-            if let Ok(params) = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(notification.params) {
-                // Full sync: the last change holds the whole text.
-                if let (Some(path), Some(change)) = (path_of(&params.text_document.uri), params.content_changes.into_iter().last()) {
-                    workspace.set_open(path, change.text, params.text_document.version);
-                }
-            }
+            let params: lsp_types::DidChangeTextDocumentParams = serde_json::from_value(notification.params).ok()?;
+            let path = path_of(&params.text_document.uri)?;
+            // Full sync: the last change holds the whole text.
+            let change = params.content_changes.into_iter().last()?;
+            workspace.set_open(path.clone(), change.text, params.text_document.version);
+            path
         }
         DidCloseTextDocument::METHOD => {
-            if let Ok(params) = serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(notification.params) {
-                // Unsaved edits are dropped; the file on disk is the source again.
-                if let Some(path) = path_of(&params.text_document.uri) {
-                    workspace.close(path);
-                }
-            }
+            let params: DidCloseTextDocumentParams = serde_json::from_value(notification.params).ok()?;
+            let path = path_of(&params.text_document.uri)?;
+            // Unsaved edits are dropped; the file on disk is the source again.
+            workspace.close(path.clone());
+            path
         }
-        _ => {}
-    }
+        _ => return None,
+    };
+    Some(path)
 }
 
 #[cfg(test)]
@@ -876,6 +945,100 @@ mod tests {
 
     fn notify(method: &str, params: serde_json::Value) -> Message {
         Message::Notification(Notification::new(method.to_string(), params))
+    }
+
+    #[test]
+    fn serves_open_documents_during_startup_and_keeps_newer_edits() {
+        use std::time::Duration;
+
+        let source = std::env::temp_dir().join(format!("blood-ls-startup-{}", std::process::id()));
+        fs::create_dir(&source).unwrap();
+        let source = ValidationDirectory(source.canonicalize().unwrap());
+        let main = source.0.join("main.blood");
+        let api = source.0.join("api.blood");
+        let deleted = source.0.join("deleted.blood");
+        let saved = "fn saved() -> u64 { let old = 1u64; old }\n";
+        let edited = "fn edited() -> u64 { let current = answer(); current }\n";
+        fs::write(&main, saved).unwrap();
+        fs::write(&api, "fn answer() -> u64 { 42u64 }\n").unwrap();
+        fs::write(&deleted, "fn deleted() {}\n").unwrap();
+        let main_uri = uri_of(&main).unwrap();
+        let api_uri = uri_of(&api).unwrap();
+        let deleted_uri = uri_of(&deleted).unwrap();
+
+        let (snapshot_ready, snapshot) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        let (server, client) = Connection::memory();
+        let thread = std::thread::spawn(move || {
+            serve_with_indexer(server, None, move |roots, cancelled| {
+                let index = WorkspaceIndex::scan(roots, cancelled);
+                let _ = snapshot_ready.send(());
+                let _ = wait.recv();
+                index
+            }).unwrap();
+        });
+        let reply = |id| {
+            let Message::Response(response) = client.receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+                else { panic!("expected a response") };
+            assert_eq!(response.id, lsp_server::RequestId::from(id));
+            response.response_result
+        };
+        client.sender.send(request(1, "initialize", json!({
+            "rootUri": uri_of(&source.0).unwrap(), "capabilities": {},
+        }))).unwrap();
+        reply(1).unwrap();
+        client.sender.send(notify("initialized", json!({}))).unwrap();
+        snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+        client.sender.send(notify("textDocument/didOpen", json!({"textDocument": {
+            "uri": main_uri, "languageId": "blood", "version": 1, "text": saved,
+        }}))).unwrap();
+        client.sender.send(request(2, "textDocument/rename", json!({
+            "textDocument": {"uri": main_uri}, "position": {"line": 0, "character": saved.rfind("old").unwrap()},
+            "newName": "renamed",
+        }))).unwrap();
+        client.sender.send(notify("textDocument/didChange", json!({
+            "textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": edited}],
+        }))).unwrap();
+        client.sender.send(notify("textDocument/didOpen", json!({"textDocument": {
+            "uri": deleted_uri, "languageId": "blood", "version": 1, "text": "fn deleted() {}\n",
+        }}))).unwrap();
+        fs::remove_file(&deleted).unwrap();
+        client.sender.send(notify("textDocument/didClose", json!({"textDocument": {"uri": deleted_uri}}))).unwrap();
+
+        client.sender.send(request(3, "textDocument/semanticTokens/full", json!({"textDocument": {"uri": main_uri}}))).unwrap();
+        assert!(!reply(3).unwrap()["data"].as_array().unwrap().is_empty());
+        let local_definition = json!({
+            "textDocument": {"uri": main_uri}, "position": {"line": 0, "character": edited.rfind("current").unwrap()},
+        });
+        client.sender.send(request(4, "textDocument/definition", local_definition.clone())).unwrap();
+        assert_eq!(reply(4).unwrap()[0]["range"]["start"]["character"], edited.find("current").unwrap());
+        let references = json!({
+            "textDocument": {"uri": main_uri}, "position": {"line": 0, "character": edited.find("answer").unwrap()},
+            "context": {"includeDeclaration": true},
+        });
+        client.sender.send(request(5, "textDocument/references", references.clone())).unwrap();
+        client.sender.send(notify("$/cancelRequest", json!({"id": 5}))).unwrap();
+        assert_eq!(reply(5).unwrap_err().code, lsp_server::ErrorCode::RequestCanceled as i32);
+        client.sender.send(request(6, "textDocument/references", references)).unwrap();
+        client.sender.send(request(7, "textDocument/definition", local_definition)).unwrap();
+        assert_eq!(reply(7).unwrap()[0]["uri"], json!(main_uri));
+        assert!(client.receiver.try_recv().is_err(), "workspace requests wait for the full index");
+
+        release.send(()).unwrap();
+        assert_eq!(reply(2).unwrap_err().code, lsp_server::ErrorCode::ContentModified as i32);
+        let uses = reply(6).unwrap();
+        let uses = uses.as_array().unwrap();
+        assert_eq!(uses.len(), 2);
+        assert!(uses.iter().any(|location| location["uri"] == json!(api_uri)));
+        assert!(uses.iter().any(|location| location["uri"] == json!(main_uri)));
+        client.sender.send(request(8, "workspace/symbol", json!({"query": ""}))).unwrap();
+        let symbols = reply(8).unwrap();
+        let names: Vec<_> = symbols.as_array().unwrap().iter().map(|symbol| symbol["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["answer", "edited"]);
+        client.sender.send(request(9, "shutdown", json!(null))).unwrap();
+        reply(9).unwrap();
+        client.sender.send(notify("exit", json!(null))).unwrap();
+        thread.join().unwrap();
     }
 
     #[cfg(unix)]
