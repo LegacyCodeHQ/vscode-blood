@@ -341,7 +341,10 @@ export function registerTesting(): Disposable {
     function changed(uri: Uri): void {
       if (uri.scheme === "file" && workspace.getWorkspaceFolder(uri)) session.changed(uri.toString());
     }
-    const changes = Disposable.from(watcher.onDidCreate(changed), watcher.onDidChange(changed), watcher.onDidDelete(changed));
+    const changes = Disposable.from(
+      watcher.onDidCreate(changed), watcher.onDidChange(changed), watcher.onDidDelete(changed),
+      workspace.onDidSaveTextDocument(({ uri }) => { if (uri.path.endsWith(".blood")) changed(uri); }),
+    );
     try {
       session.start();
       await new Promise<void>(resolve => {
