@@ -5,6 +5,10 @@ import { findOnPath } from "./server";
 
 const EXCLUDED = "**/{.git,.blood,node_modules,target}/**";
 
+export function bloodSourceFiles(): Thenable<Uri[]> {
+  return workspace.findFiles("**/*.blood", EXCLUDED);
+}
+
 export function bloodExecutable(resource?: Uri): string | undefined {
   const settings = workspace.getConfiguration("blood", resource);
   return settings.get<string>("compiler.path")

@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { readFileSync, realpathSync, writeFileSync } = require('node:fs');
+const { existsSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
 const vscode = require('vscode');
 
 async function until(find, message) {
@@ -331,6 +331,61 @@ async function checkReachingTests(root) {
   assert.equal(result.passed, 1);
 }
 
+async function checkContinuousRun(root) {
+  const leaf = vscode.Uri.joinPath(root, 'watch-leaf.blood');
+  const source = readFileSync(leaf.fsPath, 'utf8');
+  const wrapper = vscode.Uri.joinPath(root, 'watch-compiler.sh').fsPath;
+  writeFileSync(wrapper, [
+    '#!/bin/sh',
+    '"$BLOOD_COMPILER" "$@"',
+    'status=$?',
+    'if [ "$1" = test ]; then printf "%s\\n" "$*" >> "$0.log"; fi',
+    'exit "$status"',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  const log = () => existsSync(wrapper + '.log') ? readFileSync(wrapper + '.log', 'utf8').split('\n').filter(Boolean) : [];
+  const runs = () => log().filter(line => line.includes(' --exact '));
+  const fileListings = () => log().filter(line => line.includes('--all-reaching ./watch-leaf.blood'));
+  const configuration = vscode.workspace.getConfiguration('blood', root);
+  const previous = configuration.inspect('compiler.path').workspaceValue;
+  await configuration.update('compiler.path', wrapper, vscode.ConfigurationTarget.Workspace);
+  const document = await vscode.workspace.openTextDocument(leaf);
+  const save = async text => {
+    await replace(document, 0, document.getText().length, text);
+    assert(await document.save());
+  };
+  try {
+    await vscode.commands.executeCommand('testing.startContinuousRun');
+    await until(() => runs().some(line => line.includes('compat.watch indirect') && line.includes('compat.watch unrelated')),
+      'Continuous Run did not run the selected tests initially');
+    // Let the initial run and any queued startup notifications finish before the first save.
+    await new Promise(resolve => setTimeout(resolve, 650));
+
+    const beforeValue = runs().length;
+    const changed = source.replace('12u64', '13u64');
+    await save(changed);
+    const indirect = await until(() => runs()[beforeValue], 'the indirect test did not rerun after saving its dependency');
+    assert(indirect.includes('compat.watch indirect'), log().join('\n'));
+    assert(!indirect.includes('compat.watch unrelated'), log().join('\n'));
+
+    const beforeComment = runs().length;
+    const listings = fileListings().length;
+    await save(changed + '// comment-only edit\n');
+    await until(() => fileListings().length > listings, 'Continuous Run did not inspect the comment-only save');
+    await new Promise(resolve => setTimeout(resolve, 850));
+    assert.equal(runs().length, beforeComment, 'a comment-only save should not start a test run');
+
+    await save('namespace compat;\nfn }\n');
+    const fallback = await until(() => runs()[beforeComment], 'a syntax error should attempt all selected project tests');
+    assert(fallback.includes('compat.watch indirect'));
+    assert(fallback.includes('compat.watch unrelated'));
+  } finally {
+    await vscode.commands.executeCommand('testing.stopContinuousRun');
+    if (document.getText() !== source) await save(source);
+    await configuration.update('compiler.path', previous, vscode.ConfigurationTarget.Workspace);
+  }
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -338,6 +393,8 @@ exports.run = async function () {
   const answer = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'answer.blood'));
   await vscode.window.showTextDocument(main);
   await vscode.extensions.getExtension('legacycodehq.blood').activate();
+  await checkContinuousRun(root);
+  await vscode.window.showTextDocument(main);
   assert.equal(main.languageId, 'blood');
   const use = main.getText().indexOf('answer()');
   const pos = main.positionAt(use + 2);
@@ -354,7 +411,7 @@ exports.run = async function () {
   await replace(answer, literal, 7, '42');
   await until(() => !vscode.languages.getDiagnostics(answer.uri).some(d => d.severity === vscode.DiagnosticSeverity.Error),
     'compiler diagnostic did not clear');
-  let verified = 'cross-file definition, hover, and live compiler diagnostics';
+  let verified = 'selective continuous runs and syntax-error fallback, plus cross-file definition, hover, and live compiler diagnostics';
   if (await checkLengthQuickFix(main)) verified += ', plus the .length quick fix';
   await checkMissingMatchArms(main);
   await checkMissingFields(main);

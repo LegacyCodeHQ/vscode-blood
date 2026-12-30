@@ -1,0 +1,4 @@
+namespace compat;
+fn watch_caller() -> u64 { watch_leaf() }
+test "watch indirect" { assert watch_caller() == 12u64 }
+test "watch unrelated" { assert true }

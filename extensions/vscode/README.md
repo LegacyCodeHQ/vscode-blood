@@ -57,8 +57,10 @@ is installed somewhere outside PATH.
 Use **Run Blood tests with seed** to reproduce a test with a specific integer
 seed. **Fuzz Blood tests** searches eligible tape-based tests with a candidate
 count or a time budget such as `30s` per test.
-Turn on **Continuous Run** in Testing to rerun selected tests when Blood
-files in their projects change on disk.
+Turn on **Continuous Run** in Testing to rerun selected tests that can reach
+the saved Blood files, including through indirect calls. Saves that leave
+Blood's evaluated project unchanged skip the run. If Blood cannot determine
+reachability, Continuous Run tries all selected tests in the affected project.
 To run only the tests that exercise a definition, put the cursor inside it and
 choose **Blood: Run Tests That Reach This** from the editor context menu or
 Command Palette. Blood includes tests that reach the definition through other

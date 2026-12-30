@@ -1,0 +1,2 @@
+namespace compat;
+fn watch_leaf() -> u64 { 12u64 }

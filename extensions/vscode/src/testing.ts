@@ -1,10 +1,11 @@
 import { basename, isAbsolute, relative } from "node:path";
+import { stat } from "node:fs/promises";
 import { CancellationToken, CancellationTokenSource, Disposable, Location, ProgressLocation, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, commands, tests, window, workspace } from "vscode";
-import { continuousTests } from "./continuousTests";
+import { changedTestFiles, continuousTests, continuousTestSelection } from "./continuousTests";
 import { debugBloodTest } from "./debug";
 import { supportsTestExport } from "./debugTest";
 import { reachingTarget, reachingTestNames } from "./reachingTests";
-import { bloodExecutable, bloodProject, projectRoots, runBlood, saveBloodProject } from "./toolchain";
+import { bloodExecutable, bloodProject, bloodSourceFiles, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { testProfileArgs } from "./testProfileArgs";
 import { formatTestTrace, type TestTrace } from "./testTrace";
 
@@ -45,7 +46,7 @@ interface RunOptions {
   replay?: boolean;
   trace?: boolean;
   args?: readonly string[];
-  changedPaths?: ReadonlySet<string>;
+  continuous?: { paths: ReadonlySet<string>; snapshots: Map<string, string> };
 }
 
 function selectedCases(request: TestRunRequest, cases: Iterable<Case>): Case[] {
@@ -53,6 +54,15 @@ function selectedCases(request: TestRunRequest, cases: Iterable<Case>): Case[] {
     items.some(candidate => candidate.id === item.id) || (item.parent !== undefined && includes(items, item.parent));
   return [...cases].filter(({ item }) =>
     (!request.include || includes(request.include, item)) && !includes(request.exclude ?? [], item));
+}
+
+async function fileStamp(path: string): Promise<string | undefined | null> {
+  try {
+    const info = await stat(Uri.parse(path).fsPath, { bigint: true });
+    return info.isFile() ? `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` : undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null;
+  }
 }
 
 function reportCase(run: TestRun, test: Case, choice?: Choice, trace = false): void {
@@ -136,7 +146,15 @@ export function registerTesting(): Disposable {
           file.item.children.add(item);
         }
       } catch (error) {
-        project.error = String(error);
+        // Keep the last known tests available when a syntax error prevents discovery.
+        const known = controller.items.get(project.id);
+        if (known) {
+          projects[projects.length - 1] = known;
+          for (const test of cases.values()) {
+            if (test.root.toString() === project.id) nextCases.set(test.item.id, test);
+          }
+        }
+        (known ?? project).error = String(error);
       }
     }
     cases.clear();
@@ -188,25 +206,53 @@ export function registerTesting(): Disposable {
   controller.refreshHandler = discover;
 
   async function runTests(request: TestRunRequest, cancellation: CancellationToken, options: RunOptions = {}): Promise<void> {
-    const { replay, trace, args: profileArgs = [], changedPaths = [] } = options;
-    const run = controller.createTestRun(request);
+    const { replay, trace, args: profileArgs = [], continuous } = options;
+    let run: TestRun | undefined;
     const abort = new AbortController();
     const listener = cancellation.onCancellationRequested(() => abort.abort());
     if (cancellation.isCancellationRequested) abort.abort();
     try {
       if (!workspace.isTrusted) return;
       if (!cases.size && !request.include) await discover();
-      const paths = [...changedPaths];
+      const paths = [...(continuous?.paths ?? [])];
       const selected = selectedCases(request, cases.values()).filter(test =>
         !paths.length || paths.some(path => path.startsWith(test.root.toString() + "/")));
       if (!selected.length) return;
       const groups = new Map<string, Case[]>();
       for (const test of selected) {
-        run.enqueued(test.item);
         const key = replay || trace ? test.item.id : test.root.toString();
         const group = groups.get(key) ?? [];
         group.push(test);
         groups.set(key, group);
+      }
+      if (continuous) {
+        for (const [key, group] of groups) {
+          const { root } = group[0];
+          const compiler = bloodExecutable(root);
+          if (!compiler) {
+            continuous.snapshots.delete(key);
+            continue;
+          }
+          const files = paths.filter(path => path.startsWith(key + "/"))
+            .map(path => relative(root.fsPath, Uri.parse(path).fsPath).replaceAll("\\", "/"));
+          const previous = continuous.snapshots.get(key);
+          const selection = await continuousTestSelection(
+            args => runBlood(compiler, args, root.fsPath, abort.signal), files, previous);
+          if (abort.signal.aborted) return;
+          if (selection.evaluated) continuous.snapshots.set(key, selection.evaluated);
+          else continuous.snapshots.delete(key);
+          if (selection.names !== undefined) {
+            const names = new Set(selection.names);
+            const affected = group.filter(test => names.has(test.name));
+            if (affected.length) groups.set(key, affected);
+            else groups.delete(key);
+          }
+        }
+      }
+      if (!groups.size) return;
+      run = controller.createTestRun(request);
+      for (const group of groups.values()) {
+        for (const test of group) run.enqueued(test.item);
       }
       for (const group of groups.values()) {
         const { root, token } = group[0];
@@ -240,7 +286,7 @@ export function registerTesting(): Disposable {
               run.appendOutput(reason + "\r\n", undefined, test.item);
               run.skipped(test.item);
             } else {
-              reportCase(run, test, choice ?? { name: test.name, refusal: refusals.get(test.name) }, trace);
+              reportCase(run, test, choice ?? { name: test.name, refusal: refusals.get(test.name) ?? refusals.get("request") }, trace);
             }
           }
         } catch (error) {
@@ -252,7 +298,7 @@ export function registerTesting(): Disposable {
       }
     } finally {
       listener.dispose();
-      run.end();
+      run?.end();
     }
   }
 
@@ -262,12 +308,34 @@ export function registerTesting(): Disposable {
     const stopOnCancellation = token.onCancellationRequested(() => cancellation.cancel());
     if (token.isCancellationRequested) cancellation.cancel();
     continuousSessions.add(cancellation);
-    const session = continuousTests(async paths => {
+    const snapshots = new Map<string, string>();
+    const stamps = new Map<string, string>();
+    const session = continuousTests(async (events, queued) => {
+      let paths = events;
       try {
+        if (events.size) {
+          paths = await changedTestFiles(events, stamps, fileStamp);
+          if (!paths.size) return;
+        } else {
+          const files = await bloodSourceFiles().then(uris => uris.map(uri => uri.toString()), () => []);
+          await changedTestFiles(files, stamps, fileStamp);
+        }
         await discover();
-        if (!cancellation.token.isCancellationRequested) await runTests(request, cancellation.token, { changedPaths: paths });
+        if (!cancellation.token.isCancellationRequested) {
+          await runTests(request, cancellation.token, { continuous: { paths, snapshots } });
+        }
       } catch (error) {
         if (!cancellation.token.isCancellationRequested) void window.showErrorMessage(`Blood tests: ${String(error)}`);
+      } finally {
+        // The compiler may have read a queued save while inspecting this batch.
+        if (paths.size && queued().size) {
+          const newlyQueued = await changedTestFiles(
+            [...queued()].filter(path => !paths.has(path)), stamps, fileStamp, false);
+          for (const root of snapshots.keys()) {
+            if ([...paths].some(path => path.startsWith(root + "/")) &&
+              [...newlyQueued].some(path => path.startsWith(root + "/"))) snapshots.delete(root);
+          }
+        }
       }
     }, 300);
     function changed(uri: Uri): void {
