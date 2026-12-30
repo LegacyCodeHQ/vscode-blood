@@ -11,16 +11,28 @@ A language server for [Blood](https://github.com/anomalyco/blood), built on the
 v0.0.27 at commit `635fdfc`. The compatibility suite checks the standalone
 server alongside the compiler's server on the released Blood toolchain.
 
-It indexes every `.blood` file in the workspace and supports:
+## Workspace indexing
+
+Builds after 0.0.27 scan `.blood` files in the background, skipping hidden
+entries, `node_modules`, and `target`. Semantic highlighting and local
+navigation are available for open files during startup. Workspace-wide
+references, rename, and symbol search wait for the initial scan to finish.
+
+The server keeps source text and syntax trees in memory for open files. For
+closed files, it keeps declarations and lookup data and parses a file again
+when a request needs its syntax tree. Reference searches look up declarations
+by name and skip parsing closed files that cannot contain the selected name.
+
+## Editor features
 
 - Go to definition: functions, types, constants, services and layers across
   files; methods such as `Teddy.from_strs`; enum variants; service operations;
   and local variables, parameters and pattern bindings.
 - Hover: a function's signature, a type or constant's declaration, a local's or
   field's type, and the `///` doc comment above the declaration.
-  With a Blood compiler configured, hover can also show the inferred type of
-  an unannotated local from a generic call. The check runs offline against a
-  temporary copy of the workspace.
+  In builds after 0.0.27, a configured Blood compiler can also infer the type
+  of an unannotated local from a generic call. The check runs offline against
+  a temporary copy of the workspace.
 - Go to Type Definition: jump from a workspace value, field, or call to the
   declaration of its resolved type.
 - Inlay hints: show inferred types for simple local bindings whose value is a
@@ -64,13 +76,13 @@ It indexes every `.blood` file in the workspace and supports:
   types.
 - Completion after a `.`: the fields and methods of a local's declared type,
   following fields through chains such as `vm.heap.`; an enum's variants; a
-  service's operations; and a namespace's declarations. With Blood configured,
-  member completion can also use the compiler's inferred type for an
-  unannotated local, including when the editor buffer ends in a bare dot.
-  For a workspace struct
-  such as `Box<Item>`, completion and Go to Type Definition substitute explicit
-  named arguments for fields declared directly as a type parameter. Nested
-  type substitutions and compiler-wide type inference are outside this support.
+  service's operations; and a namespace's declarations. In builds after
+  0.0.27, member completion can also use the configured compiler's inferred
+  type for an unannotated local, including when the buffer ends in a bare
+  dot. For a workspace struct such as `Box<Item>`, completion and Go to Type
+  Definition substitute explicit named arguments for fields declared directly
+  as a type parameter. Nested type substitutions and compiler-wide type
+  inference are outside this support.
 - Trait methods on concrete values: completion includes instance methods from
   explicit, non-generic workspace impls, with the trait name, call signature,
   and doc comments. Go to Definition on a uniquely matched trait dot call can

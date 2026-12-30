@@ -36,6 +36,14 @@ Use `bun run --cwd extensions/vscode build` to bundle the extension or
 view, choose **Install from VSIX…** and select the file from
 `extensions/vscode/build/`.
 
+To test the VSIX with a standalone server built from the same checkout, run
+`cargo build --locked --release -p blood-language-server`. Set
+`blood.server.backend` to `standalone` and `blood.server.path` to the absolute
+path of `target/release/blood-language-server` (`blood-language-server.exe`
+on Windows), then reload the VS Code window. Use the same setting to point to
+the executable extracted from a local candidate archive. This selects the
+local server even when the VSIX and a published release share a version.
+
 ### Blood compatibility
 
 Run [Blood compatibility](https://github.com/LegacyCodeHQ/vscode-blood/actions/workflows/blood-compatibility.yml)

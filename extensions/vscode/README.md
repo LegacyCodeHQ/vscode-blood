@@ -46,7 +46,17 @@ neither is available. Set `blood.server.backend` to `compiler` and reload the
 window to use Blood's built-in `blood lsp` directly. In that mode,
 `blood.server.path` can point to the Blood compiler.
 
+Builds after 0.0.27 index the workspace in the background. Open files get
+semantic highlighting and local navigation while the initial scan runs.
+Workspace-wide references and rename wait for that scan to finish. These
+builds also use the configured compiler to infer local types from generic
+calls for hover and member completion.
+
 ## Testing
+
+Multi-seed runs, optimized and guarded runs, sanitizer profiles, smallest-input
+replay, **Copy Replay Command**, and **Update Expected Text** were added after
+the published 0.0.27 extension.
 
 Open a Blood project and use the **Testing** view or gutter icons to run
 individual tests, files, or the project suite. The extension runs the
