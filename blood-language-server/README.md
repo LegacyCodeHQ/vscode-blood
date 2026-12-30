@@ -36,7 +36,10 @@ by name and skip parsing closed files that cannot contain the selected name.
 - Go to Type Definition: jump from a workspace value, field, or call to the
   declaration of its resolved type.
 - Inlay hints: show inferred types for simple local bindings whose value is a
-  workspace struct literal or a call with a known return type.
+  workspace struct literal or a call with a known return type. When Blood is
+  configured, one background compiler check can infer additional types in the
+  requested range, including the concrete types returned by generic calls.
+  The check reads unsaved edits from a temporary workspace.
 - Signature help: show a workspace function or method's parameters and select
   the active argument while writing a call.
 - Go to implementations: find the concrete types implementing a trait, the

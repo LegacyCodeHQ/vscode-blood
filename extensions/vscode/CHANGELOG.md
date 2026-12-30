@@ -6,8 +6,8 @@
   semantic highlighting and local navigation during startup, and workspace-wide
   references and rename wait for the index. Closed files use less memory, and
   common-name reference searches are faster.
-- The configured Blood compiler can infer unannotated local types for hover
-  and member completion.
+- The configured Blood compiler can infer unannotated local types for hover,
+  member completion, and inlay hints.
 - Typing a leading dot offers variants when the context identifies the enum.
 - Test Explorer adds optimized, guarded, sanitizer, and multi-seed runs.
   Replay the original or smallest failing input, copy the replay command, and

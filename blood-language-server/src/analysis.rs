@@ -142,6 +142,7 @@ pub struct SourceEdit {
 
 pub struct TypeProbe {
     pub binding: Target,
+    pub hole: String,
     pub edits: Vec<SourceEdit>,
 }
 
@@ -177,6 +178,7 @@ pub(crate) struct Declaration {
     /// Trait and operation declarations for a concrete method body.
     trait_origins: Option<Box<[Target; 2]>>,
     concrete_trait_operation: bool,
+    generic_function: bool,
 }
 
 struct FileIndex {
@@ -979,11 +981,14 @@ impl Workspace {
 
     pub fn completion_type_probe(&self, path: &Path, offset: usize) -> Option<TypeProbe> {
         let document = &*self.document(path)?;
+        if document.text.contains(crate::type_probe::HOLE) {
+            return None;
+        }
         let start = completion_word_start(&document.text, offset);
         let dot = document.text[..start].strip_suffix('.')?.len();
         let (first_start, names) = member_path(document, dot);
         let binding = member_binding(document, first_start, names.first()?)?;
-        let mut probe = self.binding_type_probe(path, document, binding, &self.declarations())?;
+        let mut probe = self.binding_type_probe(path, document, binding, self.declarations(), crate::type_probe::HOLE.to_string())?;
         // A bare dot is a syntax error before Blood can type-check the initializer.
         // Finish the member in the temporary document with an unknown name.
         if offset == start && !document.text.as_bytes().get(start)
@@ -1079,70 +1084,79 @@ impl Workspace {
 
     pub fn hover_type_probe(&self, path: &Path, offset: usize) -> Option<TypeProbe> {
         let document = &*self.document(path)?;
+        if document.text.contains(crate::type_probe::HOLE) {
+            return None;
+        }
         let name = name_at(document, offset)?;
         let declarations = self.declarations();
         let binding = self.resolve(declarations, path, document, name).into_iter().next()?;
         if binding.path != path {
             return None;
         }
-        self.binding_type_probe(path, document, name_at(document, binding.start)?, declarations)
+        self.binding_type_probe(path, document, name_at(document, binding.start)?, declarations, crate::type_probe::HOLE.to_string())
     }
 
     fn binding_type_probe(&self, path: &Path, document: &Document, binding: Node,
-        declarations: &[Declaration]) -> Option<TypeProbe> {
+        declarations: &[Declaration], hole: String) -> Option<TypeProbe> {
         let statement = binding_owner(binding)?;
         if statement.kind() != "let_statement"
             || statement.child_by_field_name("pattern")?.byte_range() != binding.byte_range()
-            || statement.child_by_field_name("type").is_some() || document.text.contains(crate::type_probe::HOLE)
+            || statement.child_by_field_name("type").is_some()
         {
             return None;
         }
         let value = statement.child_by_field_name("value").filter(|node| !node.has_error())?;
         if value_type(document, binding, declarations).is_some() {
             let function = called_function(document, unwrap_value(value)?, declarations)?;
-            let home = &*self.document(&function.target.path)?;
-            let item = name_at(home, function.target.start)?.parent()?;
-            if !named_children(item).iter().any(|child| child.kind() == "type_parameters") {
+            if !function.generic_function {
                 return None;
             }
         }
         Some(TypeProbe {
             binding: target(path, document, binding),
-            edits: vec![SourceEdit {
-                target: target(path, document, value),
-                replacement: format!("if true {{ {} }} else {{ ${} }}", document.text_of(value), crate::type_probe::HOLE),
-            }],
+            // Insert around the value so that probes in nested bindings can
+            // share a compiler check without overlapping replacements.
+            edits: vec![
+                SourceEdit {
+                    target: Target::new(path, document, value.start_byte(), value.start_byte()),
+                    replacement: "if true { ".to_string(),
+                },
+                SourceEdit {
+                    target: Target::new(path, document, value.end_byte(), value.end_byte()),
+                    replacement: format!(" }} else {{ ${hole} }}"),
+                },
+            ],
+            hole,
         })
     }
 
-    /// Inferred types for simple, unannotated `let` bindings in the requested byte range.
-    pub fn type_hints(&self, path: &Path, start: usize, end: usize) -> Vec<TypeHint> {
-        let Some(document) = self.document(path) else { return vec![] };
-        let document = document.as_ref();
-        let declarations = self.declarations();
-        let mut hints = Vec::new();
-        let mut stack = vec![document.tree.root_node()];
-        while let Some(node) = stack.pop() {
-            stack.extend(node.named_children(&mut node.walk()));
-            if !matches!(node.kind(), "let_statement" | "let_member")
-                || node.child_by_field_name("type").is_some()
-            {
-                continue;
-            }
-            let Some(pattern) = node.child_by_field_name("pattern").or_else(|| node.child_by_field_name("name")) else {
-                continue;
-            };
-            let Some(names) = dotted_names(pattern) else { continue };
-            let [name] = names.as_slice() else { continue };
-            if name.end_byte() <= start || name.start_byte() >= end {
-                continue;
-            }
-            if let Some(ty) = type_of_let(document, *name, declarations) {
-                hints.push(TypeHint { offset: name.end_byte(), label: format!(": {ty}") });
-            }
+    pub fn inlay_type_probes(&self, path: &Path, document: &Document, start: usize, end: usize,
+        inferred: &HashMap<Target, String>) -> Vec<TypeProbe> {
+        if document.text.contains(crate::type_probe::HOLE) {
+            return vec![];
         }
-        hints.sort_by_key(|hint| hint.offset);
-        hints
+        let declarations = self.declarations();
+        inlay_bindings(document, start, end).into_iter().enumerate().filter_map(|(index, name)| {
+            if document.text_of(name) == "_" || inferred.contains_key(&target(path, document, name)) {
+                return None;
+            }
+            let hole = format!("{}_{index}", crate::type_probe::HOLE);
+            self.binding_type_probe(path, document, name, declarations, hole)
+        }).collect()
+    }
+
+    /// Inferred types for simple, unannotated `let` bindings in the requested byte range.
+    pub fn type_hints(&self, path: &Path, document: &Document, start: usize, end: usize,
+        inferred: &HashMap<Target, String>) -> Vec<TypeHint> {
+        let declarations = self.declarations();
+        inlay_bindings(document, start, end).into_iter().filter_map(|name| {
+            let ty = if inferred.is_empty() {
+                None
+            } else {
+                inferred.get(&target(path, document, name)).cloned()
+            }.or_else(|| type_of_let(document, name, declarations))?;
+            Some(TypeHint { offset: name.end_byte(), label: format!(": {ty}") })
+        }).collect()
     }
 
     /// The signature of the call surrounding `offset` and its active argument.
@@ -1465,6 +1479,7 @@ fn index_impl(path: &Path, document: &Document, item: Node, namespace: &Option<S
             detail: Some(signature(document, method)), namespace: None,
             value_type: method.child_by_field_name("return").map(|ty| document.text_of(ty).to_string()),
             target: target(path, document, name), trait_origins: None, concrete_trait_operation: false,
+            generic_function: false,
         })
     }).collect();
     Some(IndexedImpl {
@@ -1474,6 +1489,30 @@ fn index_impl(path: &Path, document: &Document, item: Node, namespace: &Option<S
 
 fn target(path: &Path, document: &Document, node: Node) -> Target {
     Target::new(path, document, node.start_byte(), node.end_byte())
+}
+
+fn inlay_bindings(document: &Document, start: usize, end: usize) -> Vec<Node<'_>> {
+    let mut bindings = Vec::new();
+    let mut stack = vec![document.tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.end_byte() <= start || node.start_byte() >= end {
+            continue;
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+        if !matches!(node.kind(), "let_statement" | "let_member") || node.child_by_field_name("type").is_some() {
+            continue;
+        }
+        let Some(pattern) = node.child_by_field_name("pattern").or_else(|| node.child_by_field_name("name")) else {
+            continue;
+        };
+        let Some(names) = dotted_names(pattern) else { continue };
+        let [name] = names.as_slice() else { continue };
+        if name.end_byte() > start && name.start_byte() < end {
+            bindings.push(*name);
+        }
+    }
+    bindings.sort_by_key(Node::start_byte);
+    bindings
 }
 
 fn strip_raw(name: &str) -> &str {
@@ -2132,6 +2171,7 @@ fn collect_fields(path: &Path, document: &Document, container: Node, owner: &str
             target: target(path, document, name),
             trait_origins: None,
             concrete_trait_operation: false,
+            generic_function: false,
         });
     }
 }
@@ -2168,6 +2208,7 @@ fn collect_declarations(path: &Path, document: &Document, items: &[Node], file_n
                     target: target(path, document, last),
                     trait_origins: None,
                     concrete_trait_operation: false,
+                    generic_function: item.named_children(&mut item.walk()).any(|child| child.kind() == "type_parameters"),
                 });
             }
             "struct_item" | "const_item" | "layer_item" => {
@@ -2187,6 +2228,7 @@ fn collect_declarations(path: &Path, document: &Document, items: &[Node], file_n
                     target: target(path, document, last),
                     trait_origins: None,
                     concrete_trait_operation: false,
+                    generic_function: false,
                 });
                 if kind == Kind::Struct {
                     collect_fields(path, document, item, &struct_name, &namespace, out);
@@ -2211,6 +2253,7 @@ fn collect_declarations(path: &Path, document: &Document, items: &[Node], file_n
                     target: target(path, document, last),
                     trait_origins: None,
                     concrete_trait_operation: false,
+                    generic_function: false,
                 });
                 let members = named_children(item);
                 let concrete_trait = kind == Kind::Trait && !members.iter().any(|child| child.kind() == "type_parameters");
@@ -2227,6 +2270,8 @@ fn collect_declarations(path: &Path, document: &Document, items: &[Node], file_n
                             value_type: member.child_by_field_name("return").map(|t| document.text_of(t).to_string()),
                             target: target(path, document, member_name),
                             trait_origins: None,
+                            generic_function: member.kind() == "fn_item"
+                                && member.named_children(&mut member.walk()).any(|child| child.kind() == "type_parameters"),
                             concrete_trait_operation: concrete_trait && member.kind() == "fn_item" && name != "copy"
                                 && member.child_by_field_name("parameters").and_then(|params| {
                                     named_children(params).into_iter().find(|parameter| parameter.kind() == "parameter")
@@ -2868,7 +2913,10 @@ mod tests {
     fn suggests_inlay_types_only_for_inferred_simple_bindings() {
         let main = "fn f() {\n    let made = Config { root: \"\", offline: false }\n    let loaded = Config.load(\"x\")\n    let written: Config = made\n    let (left, right) = pair\n}\n";
         let w = workspace(&[("model.blood", MODEL), ("main.blood", main)]);
-        let hints = w.type_hints(Path::new("main.blood"), 0, main.len());
+        let path = Path::new("main.blood");
+        let document = w.document(path).unwrap();
+        let inferred = HashMap::new();
+        let hints = w.type_hints(path, &document, 0, main.len(), &inferred);
         assert_eq!(
             hints,
             [
@@ -2877,7 +2925,7 @@ mod tests {
             ]
         );
         let loaded = main.find("loaded").unwrap();
-        assert_eq!(w.type_hints(Path::new("main.blood"), loaded, loaded + 6), [hints[1].clone()]);
+        assert_eq!(w.type_hints(path, &document, loaded, loaded + 6, &inferred), [hints[1].clone()]);
     }
 
     #[test]

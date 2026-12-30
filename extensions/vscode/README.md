@@ -50,7 +50,8 @@ The standalone server indexes the workspace in the background. Open files get
 semantic highlighting and local navigation while the initial scan runs.
 Workspace-wide references and rename wait for that scan to finish. The server
 also uses the configured compiler to infer local types from generic
-calls for hover and member completion.
+calls for hover, inlay hints, and member completion. Type a leading dot to
+see variants when the surrounding code identifies a workspace enum.
 
 ## Testing
 

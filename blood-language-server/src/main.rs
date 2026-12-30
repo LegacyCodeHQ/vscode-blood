@@ -15,6 +15,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lsp_server::{Connection, Message, Notification, Request, Response};
@@ -40,9 +41,16 @@ use semantic::Highlights;
 
 struct PendingTypeProbe {
     revision: u64,
-    binding: analysis::Target,
+    bindings: Vec<(String, analysis::Target)>,
     request: Request,
     fallback: Response,
+}
+
+struct InlayRange {
+    path: PathBuf,
+    document: Arc<analysis::Document>,
+    start: usize,
+    end: usize,
 }
 
 const HELP: &str = "\
@@ -160,7 +168,7 @@ fn serve_with_indexer(
     let confirm_edits = workspace_edit.is_some_and(|edit| edit.change_annotation_support.is_some())
         && params.capabilities.text_document.as_ref().and_then(|doc| doc.code_action.as_ref())
             .and_then(|action| action.honors_change_annotations).unwrap_or(false);
-    let (probe_output, probes) = crossbeam_channel::unbounded::<Option<String>>();
+    let (probe_output, probes) = crossbeam_channel::unbounded::<Option<HashMap<String, String>>>();
     let mut pending_probe: Option<PendingTypeProbe> = None;
     let mut inferred_types = HashMap::new();
     let mut workspace_revision = 0;
@@ -168,8 +176,16 @@ fn serve_with_indexer(
 
     loop {
         // Process waiting document changes and cancellations before replaying startup requests.
-        let message = if indexing.is_none() && !deferred.is_empty() && connection.receiver.is_empty() {
-            let (request, revision) = deferred.pop_front().expect("a deferred request is ready");
+        let ready = if indexing.is_none() && connection.receiver.is_empty() {
+            deferred.iter().position(|(request, _)| {
+                pending_probe.is_none() || !matches!(request.method.as_str(),
+                    InlayHintRequest::METHOD | HoverRequest::METHOD | Completion::METHOD)
+            })
+        } else {
+            None
+        };
+        let message = if let Some(position) = ready {
+            let (request, revision) = deferred.remove(position).expect("a deferred request is ready");
             if revision != workspace_revision && request.method != WorkspaceSymbolRequest::METHOD {
                 connection.sender.send(Response::new_err(request.id, lsp_server::ErrorCode::ContentModified as i32,
                     "The workspace changed while indexing. Retry the request.".into()).into())?;
@@ -226,12 +242,23 @@ fn serve_with_indexer(
                     continue;
                 }
                 recv(probes) -> result => {
-                    if let (Ok(ty), Some(PendingTypeProbe { revision, binding, request, fallback })) = (result, pending_probe.take()) {
+                    if let (Ok(types), Some(PendingTypeProbe { revision, bindings, request, fallback })) = (result, pending_probe.take()) {
                         let reply = if revision == workspace_revision {
-                            if let Some(ty) = ty {
-                                let reply = inferred_response(&workspace, &request, &binding, &ty, fallback);
-                                inferred_types.insert(binding, ty);
-                                reply
+                            let mut types = types.unwrap_or_default();
+                            let mut resolved = None;
+                            for (hole, binding) in bindings {
+                                if let Some(ty) = types.remove(&hole) {
+                                    inferred_types.insert(binding.clone(), ty);
+                                    resolved = Some(binding);
+                                }
+                            }
+                            if let Some(binding) = resolved {
+                                if request.method == InlayHintRequest::METHOD {
+                                    let range = inlay_range(&workspace, &request);
+                                    inlay_response(&workspace, &request, range.as_ref(), &inferred_types)
+                                } else {
+                                    inferred_response(&workspace, &request, &binding, &inferred_types[&binding], fallback)
+                                }
                             } else if request.method == HoverRequest::METHOD && let Some(compiler) = compiler.as_mut() {
                                 match compiler.navigate(request, fallback, vec![]) {
                                     Ok(()) => continue,
@@ -284,7 +311,7 @@ fn serve_with_indexer(
                     connection.sender.send(Response::new_ok(request.id, actions).into())?;
                     continue;
                 }
-                if !matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD | Completion::METHOD) {
+                if !matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD | Completion::METHOD | InlayHintRequest::METHOD) {
                     let retry = (indexing.is_some()
                         && matches!(request.method.as_str(), GotoTypeDefinition::METHOD | SignatureHelpRequest::METHOD))
                         .then(|| request.clone());
@@ -296,30 +323,44 @@ fn serve_with_indexer(
                     connection.sender.send(response.into())?;
                     continue;
                 }
+                let inlay = (request.method == InlayHintRequest::METHOD)
+                    .then(|| inlay_range(&workspace, &request)).flatten();
                 let (response, trait_origins) = if request.method == GotoDefinition::METHOD {
                     let (result, trait_origins) = serde_json::from_value::<GotoDefinitionParams>(request.params.clone())
                         .ok().and_then(|params| definition(&workspace, params)).unzip();
                     (Response::new_ok(request.id.clone(), result), trait_origins.unwrap_or_default())
+                } else if request.method == InlayHintRequest::METHOD {
+                    (inlay_response(&workspace, &request, inlay.as_ref(), &inferred_types), vec![])
                 } else {
                     (handle_request(&workspace, &colors, request.clone(), versioned_edits, compiler_executable.as_deref()), vec![])
                 };
-                if let Some(executable) = compiler_executable.as_ref()
-                    && let Some(probe) = expression_type_probe(&workspace, &request)
-                {
-                    if indexing.is_some() {
-                        deferred.push_back((request, workspace_revision));
-                        continue;
-                    }
-                    if let Some(ty) = inferred_types.get(&probe.binding) {
-                        connection.sender.send(inferred_response(&workspace, &request, &probe.binding, ty, response).into())?;
-                        continue;
-                    } else if pending_probe.is_none()
-                        && let Some(root) = workspace.validation_root(&probe.binding.path)
-                    {
+                if let Some(executable) = compiler_executable.as_ref() {
+                    let probes = if let Some(range) = inlay.as_ref() {
+                        workspace.inlay_type_probes(&range.path, &range.document, range.start, range.end, &inferred_types)
+                    } else if let Some(probe) = expression_type_probe(&workspace, &request) {
+                        if let Some(ty) = inferred_types.get(&probe.binding) {
+                            connection.sender.send(inferred_response(&workspace, &request, &probe.binding, ty, response).into())?;
+                            continue;
+                        }
+                        vec![probe]
+                    } else {
+                        vec![]
+                    };
+                    if let Some(root) = probes.first().and_then(|probe| workspace.validation_root(&probe.binding.path)) {
+                        if indexing.is_some() || pending_probe.is_some() {
+                            deferred.push_back((request, workspace_revision));
+                            continue;
+                        }
                         let root = root.to_path_buf();
-                        let snapshot = workspace.snapshot(&root, &probe.edits);
+                        let mut edits = Vec::new();
+                        let mut bindings = Vec::new();
+                        for probe in probes {
+                            bindings.push((probe.hole, probe.binding));
+                            edits.extend(probe.edits);
+                        }
+                        let snapshot = workspace.snapshot(&root, &edits);
                         pending_probe = Some(PendingTypeProbe {
-                            revision: workspace_revision, binding: probe.binding, request, fallback: response,
+                            revision: workspace_revision, bindings, request, fallback: response,
                         });
                         let executable = executable.clone();
                         let output = probe_output.clone();
@@ -437,28 +478,6 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
         }
         HoverRequest::METHOD => {
             let result = serde_json::from_value::<HoverParams>(request.params).ok().and_then(|params| hover(workspace, params));
-            Response::new_ok(request.id, result)
-        }
-        InlayHintRequest::METHOD => {
-            let result = serde_json::from_value::<InlayHintParams>(request.params).ok().and_then(|params| {
-                let path = path_of(&params.text_document.uri)?;
-                let document = workspace.document(&path)?;
-                let start = document.offset(params.range.start.line, params.range.start.character);
-                let end = document.offset(params.range.end.line, params.range.end.character);
-                Some(workspace.type_hints(&path, start, end).into_iter().map(|hint| {
-                    let (line, character) = document.position(hint.offset);
-                    InlayHint {
-                        position: Position::new(line, character),
-                        label: InlayHintLabel::String(hint.label),
-                        kind: Some(InlayHintKind::TYPE),
-                        text_edits: None,
-                        tooltip: None,
-                        padding_left: None,
-                        padding_right: None,
-                        data: None,
-                    }
-                }).collect::<Vec<_>>())
-            });
             Response::new_ok(request.id, result)
         }
         SignatureHelpRequest::METHOD => {
@@ -826,6 +845,36 @@ fn hover(workspace: &Workspace, params: HoverParams) -> Option<Hover> {
     Some(Hover { contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value }), range: None })
 }
 
+fn inlay_range(workspace: &Workspace, request: &Request) -> Option<InlayRange> {
+    let params: InlayHintParams = serde_json::from_value(request.params.clone()).ok()?;
+    let path = path_of(&params.text_document.uri)?;
+    let document = workspace.document(&path)?;
+    let start = document.offset(params.range.start.line, params.range.start.character);
+    let end = document.offset(params.range.end.line, params.range.end.character);
+    Some(InlayRange { path, document, start, end })
+}
+
+fn inlay_response(workspace: &Workspace, request: &Request, range: Option<&InlayRange>,
+    inferred: &HashMap<analysis::Target, String>) -> Response {
+    let result = range.map(|range| {
+        workspace.type_hints(&range.path, &range.document, range.start, range.end, inferred)
+            .into_iter().map(|hint| {
+                let (line, character) = range.document.position(hint.offset);
+                InlayHint {
+                    position: Position::new(line, character),
+                    label: InlayHintLabel::String(hint.label),
+                    kind: Some(InlayHintKind::TYPE),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: None,
+                    padding_right: None,
+                    data: None,
+                }
+            }).collect::<Vec<_>>()
+    });
+    Response::new_ok(request.id.clone(), result)
+}
+
 fn expression_type_probe(workspace: &Workspace, request: &Request) -> Option<analysis::TypeProbe> {
     let for_completion = match request.method.as_str() {
         Completion::METHOD => true,
@@ -1097,6 +1146,67 @@ exit 1
         assert_eq!(completions[0]["label"], "magnitude");
         assert_eq!(completions[0]["detail"], "u64");
         assert_eq!(fs::read_to_string(main).unwrap(), text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compiler_inlay_hints_batch_generic_bindings_and_follow_unsaved_edits() {
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("blood-ls-inlay-probe-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = ValidationDirectory(root.canonicalize().unwrap());
+        let main = root.0.join("main.blood");
+        let text = "struct First {}\nstruct Second {}\n\
+            fn identity<T>(move value: T) -> T { value }\n\
+            fn f() {\n    let first = identity(move First {})\n    let second = identity(move Second {})\n}\n";
+        fs::write(&main, text).unwrap();
+        fs::write(root.0.join("package.blood"), "Package { name: \"probe\" }\n").unwrap();
+        let compiler = root.0.join("compiler.sh");
+        fs::write(&compiler, r#"#!/bin/sh
+[ "$1" != lsp ] || exit 0
+grep -Fq '$blood_lsp_type_probe_0' main.blood && grep -Fq '$blood_lsp_type_probe_1' main.blood || exit 1
+printf x >> "${0%/*}/probe-count"
+first=probe.First
+if grep -q UnsavedFirst main.blood; then first=probe.UnsavedFirst; fi
+printf '{"diagnostics":["[check] rejected typed_hole: $blood_lsp_type_probe_0 : %s (probe.f) at main.blood:5:20 (expr 1)", "[check] rejected typed_hole: $blood_lsp_type_probe_1 : probe.Second\\n  move first : %s (probe.f) at main.blood:6:20 (expr 2)"]}\n' "$first" "$first"
+exit 1
+"#).unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+        let uri = uri_of(&main).unwrap();
+        let (server, client) = Connection::memory();
+        let thread = std::thread::spawn(move || serve(server, Some(compiler.as_os_str())).unwrap());
+        let reply = |id| {
+            let Message::Response(response) = client.receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+                else { panic!("expected a response") };
+            assert_eq!(response.id, lsp_server::RequestId::from(id));
+            response.response_result.unwrap()
+        };
+        client.sender.send(request(1, "initialize", json!({"rootUri": uri_of(&root.0), "capabilities": {}}))).unwrap();
+        reply(1);
+        client.sender.send(notify("initialized", json!({}))).unwrap();
+        client.sender.send(notify("textDocument/didOpen", json!({"textDocument": {
+            "uri": uri, "languageId": "blood", "version": 1, "text": text,
+        }}))).unwrap();
+        let hints = |id| {
+            client.sender.send(request(id, "textDocument/inlayHint", json!({
+                "textDocument": {"uri": uri}, "range": {"start": {"line": 4, "character": 0}, "end": {"line": 6, "character": 0}},
+            }))).unwrap();
+            reply(id).as_array().unwrap().iter().map(|hint| hint["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(hints(2), [": probe.First", ": probe.Second"]);
+        assert_eq!(hints(3), [": probe.First", ": probe.Second"]);
+        assert_eq!(fs::read_to_string(root.0.join("probe-count")).unwrap(), "x");
+        client.sender.send(notify("textDocument/didChange", json!({
+            "textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": text.replace("First", "UnsavedFirst")}],
+        }))).unwrap();
+        assert_eq!(hints(4), [": probe.UnsavedFirst", ": probe.Second"]);
+        assert_eq!(fs::read_to_string(root.0.join("probe-count")).unwrap(), "xx");
+        assert_eq!(fs::read_to_string(main).unwrap(), text);
+        client.sender.send(request(5, "shutdown", json!(null))).unwrap();
+        reply(5);
+        client.sender.send(notify("exit", json!(null))).unwrap();
+        thread.join().unwrap();
     }
 
     #[cfg(unix)]

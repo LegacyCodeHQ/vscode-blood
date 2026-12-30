@@ -34,6 +34,42 @@ function landsOn(locations, document, text) {
   });
 }
 
+async function checkContextualTypes(document) {
+  const original = document.getText();
+  const disk = readFileSync(document.uri.fsPath, 'utf8');
+  const source = [
+    '',
+    'fn editor_identity<T>(move value: T) -> T { value }',
+    'fn editor_inference() -> i32 {',
+    '    let editor_config = editor_identity(move Config { value: 7 })',
+    '    let editor_number = editor_identity(8i32)',
+    '    editor_config.value + editor_number',
+    '}',
+    'enum EditorChoice { First, Second }',
+    'fn editor_choose() -> EditorChoice { .First }',
+    '',
+  ].join('\n');
+  await replace(document, original.length, 0, source);
+  try {
+    const range = new vscode.Range(at(document, 'let editor_config'), at(document, 'editor_config.value +'));
+    await until(async () => {
+      const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', document.uri, range);
+      return hints?.some(hint => hint.label === ': compat.Config') && hints.some(hint => hint.label === ': i32');
+    }, 'expected compiler-backed inlay hints for both generic bindings');
+
+    const dot = at(document, '{ .First }', '{ .'.length);
+    await replace(document, document.offsetAt(dot), 'First'.length, '');
+    await until(async () => {
+      const completions = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', document.uri, dot);
+      const variants = completions?.items.filter(item => item.kind === vscode.CompletionItemKind.EnumMember);
+      return variants?.some(item => item.label === 'First') && variants.some(item => item.label === 'Second');
+    }, 'expected variants after a bare leading dot');
+    assert.equal(readFileSync(document.uri.fsPath, 'utf8'), disk);
+  } finally {
+    await replace(document, original.length, document.getText().length - original.length, '');
+  }
+}
+
 async function checkIndentation(root) {
   const uri = vscode.Uri.joinPath(root, 'indent-smoke.blood');
   writeFileSync(uri.fsPath, 'fn smoke() {');
@@ -505,6 +541,7 @@ exports.run = async function () {
     const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', main.uri,
       new vscode.Range(new vscode.Position(0, 0), main.lineAt(main.lineCount - 1).range.end));
     assert(hints?.some(hint => hint.label === ': Config'), 'inferred Config hint missing');
+    await checkContextualTypes(main);
     const signature = await vscode.commands.executeCommand('vscode.executeSignatureHelpProvider',
       main.uri, at(main, 'make_config()', 'make_config('.length));
     assert(signature?.signatures.some(item => item.label.includes('make_config()')), 'signature help missing');
@@ -545,7 +582,7 @@ exports.run = async function () {
     const after = await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens', main.uri);
     assert(after.data.length > 0);
     await replace(main, use + 3, 0, 'wer()');
-    verified += ', plus references, completion with trait documentation, semantic tokens, inlay hints, signature help, type definitions, implementations, and shorthand rename';
+    verified += ', plus references, trait and leading-dot completion, semantic tokens, compiler-backed inlay hints, signature help, type definitions, implementations, and shorthand rename';
   }
   await checkIndentation(root);
   verified += ', plus automatic closing-brace indentation';
