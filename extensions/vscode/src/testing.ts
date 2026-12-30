@@ -415,6 +415,8 @@ export function registerTesting(): Disposable {
   }
   const profiles = [
     { name: "Run Blood tests with seed", kind: "seed", value: "0", prompt: "Enter a Blood seed (unsigned 64-bit integer)." },
+    { name: "Run with More Seeds", kind: "seeds", value: "200",
+      prompt: "Enter a positive seed count or START:COUNT (e.g. 42:200). The last seed must fit in an unsigned 64-bit integer." },
     { name: "Fuzz Blood tests", kind: "fuzz", value: "50", prompt: "Enter candidates per test or seconds, such as 30s." },
   ] as const;
   for (const { name, kind, value, prompt } of profiles) {

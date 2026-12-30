@@ -55,8 +55,11 @@ case when Blood returned a replay token. Set `blood.compiler.path` if Blood
 is installed somewhere outside PATH.
 
 Use **Run Blood tests with seed** to reproduce a test with a specific integer
-seed. **Fuzz Blood tests** searches eligible tape-based tests with a candidate
-count or a time budget such as `30s` per test.
+seed. Use **Run with More Seeds** to run eligible tests with a seed count such
+as `200`, starting at zero, or with a range such as `42:200`, starting at 42.
+If Blood returns a replay token for a failed seed, choose **Replay Blood
+failure** for that test. **Fuzz Blood tests** searches eligible tape-based
+tests with a candidate count or a time budget such as `30s` per test.
 Choose **Run Optimized** for a release-mode test run or **Run with Guard
 Pages** to enable guard-page checks in native tests. Choose **Run with
 AddressSanitizer**, **Run with ThreadSanitizer**, or **Run with
