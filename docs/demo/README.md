@@ -2,8 +2,8 @@
 
 Browse the [individual feature screenshots](screenshots/README.md).
 
-Use a local build so the screenshots show the features on this branch. From
-the repository root, build the server and package the extension.
+Use Blood v0.0.27 and a local extension build to try the demo. From the
+repository root, build the server and package the extension.
 
 ```sh
 cargo build --locked -p blood-language-server
@@ -27,6 +27,8 @@ stay separate from the checked-in example.
 3. In `main.blood`, change `subtotal: 300` to `subtotal: "300"`. Pause
    on the compiler error, then restore `300` and show it clear.
 4. In Testing, run **adds tax to the subtotal** and show the green result.
+5. Put the cursor inside `total` and run **Blood: Run Tests That Reach This**
+   to run the invoice test from the editor.
 
 For a longer demo, add any of these shots:
 
@@ -34,6 +36,7 @@ For a longer demo, add any of these shots:
 - Add `.clone()` after `invoice.subtotal`, run **Blood: Lint Current File**,
   then apply **Remove unnecessary clone** from the Quick Fix menu.
 - Put a gutter breakpoint on `let tax` in `invoice.blood`. Start **Debug Blood
-  program**, show the call stack at the breakpoint, then step once.
+  program**, show the Variables pane and call stack, then step once. On Linux,
+  install CodeLLDB and set `"blood.debug.adapter": "codelldb"` to inspect locals.
 
 Keep the relevant editor pane visible and close auxiliary views before capturing each shot.

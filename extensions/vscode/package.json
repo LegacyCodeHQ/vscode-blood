@@ -1,8 +1,8 @@
 {
   "name": "blood",
   "displayName": "Blood",
-  "description": "Blood language support with compiler diagnostics, code completion, cross-file navigation, and syntax highlighting.",
-  "keywords": ["blood", "blood lang", "language server", "syntax highlighting"],
+  "description": "Blood language support with live diagnostics, completion, cross-file navigation and rename, Test Explorer, and source debugging.",
+  "keywords": ["blood", "blood lang", "language server", "syntax highlighting", "test explorer", "debugging"],
   "version": "0.0.24",
   "publisher": "legacycodehq",
   "icon": "images/icon.png",

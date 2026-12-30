@@ -1,0 +1,24 @@
+# Changelog
+
+## 0.0.27
+
+- Added inferred local type hints, call signature help, Go to Type Definition,
+  and Go to Implementations. Expanded compiler-validated rename to cover
+  shorthand fields, destructuring, and named enum payloads.
+- Added Test Explorer profiles for seeded runs, fuzzing, and VM traces.
+  Continuous Run uses Blood's reachability results to select tests affected by
+  saves. **Blood: Run Tests That Reach This** runs tests that exercise the
+  definition under the cursor.
+- Added CodeLLDB as an optional program debugger. On Linux x86-64 and ARM64,
+  it shows Blood arguments and locals in the Variables pane at a source
+  breakpoint. Native test debugging requires a compiler that supports
+  `blood test --emit-exe`, which Blood v0.0.27 does not provide.
+- Added manifest completion and hover, dependency fetch and lock tasks, and
+  quick fixes for missing cached dependencies and stale locks. Library and
+  fetched package definitions open in read-only editors when the compiler
+  can resolve them.
+- Added compiler-backed fixes for missing match arms and initializer fields,
+  `.length` to `.len()` edits, and missing `needs` or `fails` clauses.
+  Effect propagation previews compiler-validated edits through callers.
+- Updated the standalone parser for Blood v0.0.27 and aligned closing braces
+  as you type.

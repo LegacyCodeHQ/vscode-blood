@@ -7,8 +7,9 @@ releases and maintain the standalone server while those editing features
 remain gaps in the official server.
 
 A language server for [Blood](https://github.com/anomalyco/blood), built on the
-[official Anomaly Tree-sitter grammar](vendor/anomaly-blood), vendored from Blood
-`dev` at commit `45e3ef80` and tested against the Blood `v0.0.25` parser corpus.
+[official Anomaly Tree-sitter grammar](vendor/anomaly-blood) from Blood
+v0.0.27 at commit `635fdfc`. The compatibility suite checks the standalone
+server alongside the compiler's server on the released Blood toolchain.
 
 It indexes every `.blood` file in the workspace and supports:
 
@@ -17,6 +18,8 @@ It indexes every `.blood` file in the workspace and supports:
   and local variables, parameters and pattern bindings.
 - Hover: a function's signature, a type or constant's declaration, a local's or
   field's type, and the `///` doc comment above the declaration.
+- Go to Type Definition: jump from a workspace value, field, or call to the
+  declaration of its resolved type.
 - Inlay hints: show inferred types for simple local bindings whose value is a
   workspace struct literal or a call with a known return type.
 - Signature help: show a workspace function or method's parameters and select
@@ -38,7 +41,11 @@ It indexes every `.blood` file in the workspace and supports:
   renamed in constructors and patterns such as `Reply.Ok { value }`, and in
   inferred arms such as `.Ok { value }` when matching an explicitly typed local.
   Expanded workspace renames are staged in a temporary
-  copy and must pass `blood check` before an edit is returned.
+  copy and must pass `blood check` before an edit is returned. The check uses
+  the project's existing dependency locks.
+- Effect quick fixes: add a missing `needs` or `fails` entry to a top-level
+  function. With a Blood compiler configured, preview edits that propagate
+  the requirement through callers after validation in a temporary copy.
 - Document highlight: the uses of the name under the cursor in the current
   file, with its declaration marked as a write.
 - Document and workspace symbols: browse declarations in the current file or
