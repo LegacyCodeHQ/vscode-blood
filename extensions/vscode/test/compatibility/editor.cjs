@@ -121,7 +121,8 @@ async function checkMissingFields(document) {
   await replace(document, original.length, 0, extra);
   for (const field of ['size', 'tall']) {
     const diagnostic = await until(() => vscode.languages.getDiagnostics(document.uri)
-      .find(d => d.code === 'missing_struct_field' && d.message.endsWith(`: ${field}`)),
+      .find(d => d.code === 'missing_struct_field' &&
+        (d.message.endsWith(`: ${field}`) || d.message.includes(`missing field \`${field}: `))),
       `expected a diagnostic for the required field ${field}`);
     const actions = await vscode.commands.executeCommand('vscode.executeCodeActionProvider',
       document.uri, diagnostic.range, vscode.CodeActionKind.QuickFix.value);

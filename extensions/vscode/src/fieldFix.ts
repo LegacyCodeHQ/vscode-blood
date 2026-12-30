@@ -3,7 +3,10 @@ import { type DiagnosticText, identifier, insertBeforeClosingBrace, typedHoles }
 function missingField(diagnostic: DiagnosticText): string | undefined {
   if (diagnostic.source !== "blood" || diagnostic.code !== "missing_struct_field" ||
     typeof diagnostic.message !== "string") return;
-  return /^rejected missing_struct_field: ([A-Za-z_]\w*)$/.exec(diagnostic.message)?.[1];
+  const bare = /^rejected missing_struct_field: ([A-Za-z_]\w*)$/.exec(diagnostic.message);
+  const typed = /^rejected missing_struct_field: missing field `([A-Za-z_]\w*): [^\r\n]+` in `[^`\r\n]+`$/
+    .exec(diagnostic.message);
+  return (bare ?? typed)?.[1];
 }
 
 export function isFieldDiagnostic(diagnostic: DiagnosticText): boolean {

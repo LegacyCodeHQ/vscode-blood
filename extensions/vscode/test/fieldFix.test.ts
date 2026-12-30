@@ -7,6 +7,13 @@ const diagnostic = {
   message: "rejected missing_struct_field: size",
 };
 
+test("adds a missing field from the typed Blood 0.0.27 diagnostic", () => {
+  const source = ".{ age: 1u64 }";
+  const message = "rejected missing_struct_field: missing field `size: Option<u64>` in `compat.Required`";
+  const fix = fieldFix({ ...diagnostic, message }, source, source, "", "  ", "\n");
+  expect(fix?.text).toContain("size: $field_size,");
+});
+
 test("adds the reported field to a braced initializer, preserving comments", () => {
   const source = "User {\n        name: name // keep\n    }";
   expect(fieldFix(diagnostic, source, source, "    ", "    ", "\n")).toEqual({
