@@ -54,6 +54,10 @@ compiler on saved sources. Select **Replay Blood failure** to rerun the
 original failing input, or **Replay Smallest Failing Input** to use the
 reduced input if Blood found one. Set `blood.compiler.path` if Blood is
 installed somewhere outside PATH.
+To reproduce a failure in a terminal, right-click the test in Test Explorer
+and choose **Copy Replay Command**. If Blood found a smaller input, choose
+which case to copy. Run the command from the test's project folder using the
+same Blood toolchain. On Windows the command is quoted for PowerShell.
 
 Use **Run Blood tests with seed** to reproduce a test with a specific integer
 seed. Use **Run with More Seeds** to run eligible tests with a seed count such

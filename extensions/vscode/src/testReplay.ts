@@ -43,3 +43,11 @@ export function replayTestArguments(replay: TestReplay | undefined, input: Repla
     : input === "original" ? replay.original ?? replay.reduced : replay.reduced;
   if (token) return ["--replay", token, ...(trace ? [] : replay.options)];
 }
+
+export function replayTestCommand(replay: TestReplay | undefined, input: ReplayInput, platform: NodeJS.Platform): string | undefined {
+  const args = replayTestArguments(replay, input);
+  if (!args) return;
+  const [flag, token, ...options] = args;
+  const escaped = token.replaceAll("'", platform === "win32" ? "''" : "'\\''");
+  return ["blood", "test", flag, `'${escaped}'`, ...options].join(" ");
+}

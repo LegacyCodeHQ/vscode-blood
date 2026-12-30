@@ -1,13 +1,13 @@
 import { basename, isAbsolute, relative } from "node:path";
 import { stat } from "node:fs/promises";
-import { CancellationToken, CancellationTokenSource, Disposable, Location, ProgressLocation, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, commands, tests, window, workspace } from "vscode";
+import { CancellationToken, CancellationTokenSource, Disposable, Location, ProgressLocation, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, commands, env, tests, window, workspace } from "vscode";
 import { changedTestFiles, continuousTests, continuousTestSelection } from "./continuousTests";
 import { debugBloodTest } from "./debug";
 import { supportsTestExport } from "./debugTest";
 import { reachingTarget, reachingTestNames } from "./reachingTests";
 import { bloodExecutable, bloodProject, bloodSourceFiles, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { fixedTestProfiles, testProfileArgs } from "./testProfileArgs";
-import { recordTestReplay, replayTestArguments, type ReplayInput, type ReplayWitnesses, type TestReplay, type TestReplayMode } from "./testReplay";
+import { recordTestReplay, replayTestArguments, replayTestCommand, type ReplayInput, type ReplayWitnesses, type TestReplay, type TestReplayMode } from "./testReplay";
 import { formatTestTrace, type TestTrace } from "./testTrace";
 
 interface TestEntry {
@@ -418,6 +418,27 @@ export function registerTesting(): Disposable {
     });
   });
 
+  const copyReplay = commands.registerCommand("blood.copyReplayCommand", async (item: TestItem | undefined) => {
+    if (!workspace.isTrusted) return;
+    const replay = item && cases.get(item.id)?.replay;
+    const original = replayTestCommand(replay, "original", process.platform);
+    if (!original) {
+      void window.showInformationMessage("Blood has no replay command for this test.");
+      return;
+    }
+    const reduced = replayTestCommand(replay, "reduced", process.platform);
+    const selected = reduced && reduced !== original
+      ? (await window.showQuickPick([
+        { label: "Original failing input", command: original },
+        { label: "Smallest failing input", command: reduced },
+      ], { placeHolder: "Choose which Blood replay command to copy" }))?.command
+      : original;
+    if (selected) {
+      await env.clipboard.writeText(selected);
+      window.setStatusBarMessage("Blood replay command copied.", 3000);
+    }
+  });
+
   controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) =>
     request.continuous ? runContinuously(request, token) : runTests(request, token), true, undefined, true);
   controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, { replay: "original" }));
@@ -463,7 +484,7 @@ export function registerTesting(): Disposable {
     clearTimeout(timer);
     timer = setTimeout(() => void discover().catch(error => window.showWarningMessage(String(error))), 350);
   };
-  return Disposable.from(controller, reaching, watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
+  return Disposable.from(controller, reaching, copyReplay, watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
     watcher.onDidDelete(schedule), workspace.onDidChangeWorkspaceFolders(schedule), { dispose: () => {
       clearTimeout(timer);
       for (const session of continuousSessions) session.cancel();
