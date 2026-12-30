@@ -1,9 +1,10 @@
-import { basename, isAbsolute } from "node:path";
-import { CancellationToken, CancellationTokenSource, Disposable, Location, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, tests, window, workspace } from "vscode";
+import { basename, isAbsolute, relative } from "node:path";
+import { CancellationToken, CancellationTokenSource, Disposable, Location, ProgressLocation, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, commands, tests, window, workspace } from "vscode";
 import { continuousTests } from "./continuousTests";
 import { debugBloodTest } from "./debug";
 import { supportsTestExport } from "./debugTest";
-import { bloodExecutable, projectRoots, runBlood, saveBloodProject } from "./toolchain";
+import { reachingTarget, reachingTestNames } from "./reachingTests";
+import { bloodExecutable, bloodProject, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { testProfileArgs } from "./testProfileArgs";
 import { formatTestTrace, type TestTrace } from "./testTrace";
 
@@ -288,6 +289,53 @@ export function registerTesting(): Disposable {
     }
   }
 
+  const reaching = commands.registerCommand("blood.runTestsThatReach", async () => {
+    const editor = window.activeTextEditor;
+    if (!workspace.isTrusted || !editor || editor.document.languageId !== "blood" ||
+      editor.document.uri.scheme !== "file") return;
+    const { document } = editor;
+    await window.withProgress({ location: ProgressLocation.Notification, title: "Find Blood tests that reach this definition",
+      cancellable: true }, async (_, token) => {
+      const abort = new AbortController();
+      const listener = token.onCancellationRequested(() => abort.abort());
+      if (token.isCancellationRequested) abort.abort();
+      try {
+        const root = await bloodProject(document.uri);
+        const compiler = root && bloodExecutable(root);
+        if (!root || !compiler) throw new Error("Open a Blood project and configure the Blood compiler.");
+        if (abort.signal.aborted) return;
+        if (!await saveBloodProject(root)) throw new Error("Save Blood sources before finding reaching tests.");
+        const source = document.getText();
+        const version = document.version;
+        const path = relative(root.fsPath, document.uri.fsPath).replaceAll("\\", "/");
+        const ask = (args: string[]) => runBlood(compiler, args, root.fsPath, abort.signal);
+        const target = await reachingTarget(ask, root.fsPath, path, source, document.offsetAt(editor.selection.active));
+        if (document.isClosed || document.version !== version || abort.signal.aborted) return;
+        if (!target) {
+          void window.showInformationMessage("Place the cursor inside a Blood definition to find its reaching tests.");
+          return;
+        }
+        const names = reachingTestNames(JSON.parse(await ask(["test", "--list", "--json", "--all-reaching", target])));
+        if (!names.length) {
+          void window.showInformationMessage(`No Blood tests reach ${target}.`);
+          return;
+        }
+        await discovery;
+        await discover();
+        if (document.isClosed || document.version !== version || abort.signal.aborted) return;
+        const items = names.map(name => cases.get(JSON.stringify([root.toString(), name]))?.item);
+        if (!items.every((item): item is TestItem => item !== undefined)) {
+          throw new Error("Blood listed reaching tests that could not be found in Test Explorer.");
+        }
+        await runTests(new TestRunRequest(items), token);
+      } catch (error) {
+        if (!abort.signal.aborted) void window.showErrorMessage(`Blood tests: ${String(error)}`);
+      } finally {
+        listener.dispose();
+      }
+    });
+  });
+
   controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) =>
     request.continuous ? runContinuously(request, token) : runTests(request, token), true, undefined, true);
   controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, { replay: true }));
@@ -326,7 +374,7 @@ export function registerTesting(): Disposable {
     clearTimeout(timer);
     timer = setTimeout(() => void discover().catch(error => window.showWarningMessage(String(error))), 350);
   };
-  return Disposable.from(controller, watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
+  return Disposable.from(controller, reaching, watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
     watcher.onDidDelete(schedule), workspace.onDidChangeWorkspaceFolders(schedule), { dispose: () => {
       clearTimeout(timer);
       for (const session of continuousSessions) session.cancel();

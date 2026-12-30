@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { readFileSync, realpathSync, writeFileSync } = require('node:fs');
 const vscode = require('vscode');
 
@@ -238,6 +239,30 @@ async function checkDependencyTasks(root) {
   }
 }
 
+async function checkReachingTests(root) {
+  const uri = vscode.Uri.joinPath(root, 'reachability.blood');
+  writeFileSync(uri.fsPath, 'namespace compat;\n');
+  const document = await vscode.workspace.openTextDocument(uri);
+  await replace(document, document.getText().length, 0, [
+    'fn reaching_leaf() -> u64 {',
+    '    12u64',
+    '}',
+    'fn reaching_caller() -> u64 { reaching_leaf() }',
+    'test "reaches through a caller" { assert reaching_caller() == 12u64 }',
+    'test "unrelated deliberately fails" { assert false }',
+    '',
+  ].join('\n'));
+  const editor = await vscode.window.showTextDocument(document);
+  const cursor = at(document, '12u64', 1);
+  editor.selection = new vscode.Selection(cursor, cursor);
+  await vscode.commands.executeCommand('blood.runTestsThatReach');
+  const result = JSON.parse(execFileSync(process.env.BLOOD_COMPILER, ['test', '--last', '--json'],
+    { cwd: root.fsPath, encoding: 'utf8' }));
+  assert.equal(result.filter, 'compat.reaches through a caller');
+  assert.equal(result.picked, 1);
+  assert.equal(result.passed, 1);
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -318,10 +343,13 @@ exports.run = async function () {
     assert(completion.items.some(item => (item.label.label || item.label) === 'answer'));
     const after = await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens', main.uri);
     assert(after.data.length > 0);
+    await replace(main, use + 3, 0, 'wer()');
     verified += ', plus references, completion with trait documentation, semantic tokens, inlay hints, signature help, type definitions, implementations, and shorthand rename';
   }
   await checkIndentation(root);
   verified += ', plus automatic closing-brace indentation';
+  await checkReachingTests(root);
+  verified += ', plus running only tests that reach the cursor definition';
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';
   writeFileSync(process.env.BLOOD_COMPAT_EDITOR_RESULT,
     `VS Code ${vscode.version}: ${backend} passed ${verified}.\n`);

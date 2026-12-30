@@ -84,8 +84,14 @@
     "commands": [
       { "command": "blood.lintFile", "title": "Blood: Lint Current File", "enablement": "editorLangId == blood" },
       { "command": "blood.saveProject", "title": "Blood: Save Project", "enablement": "editorLangId == blood" },
-      { "command": "blood.runProject", "title": "Blood: Run Project", "enablement": "editorLangId == blood" }
+      { "command": "blood.runProject", "title": "Blood: Run Project", "enablement": "editorLangId == blood" },
+      { "command": "blood.runTestsThatReach", "title": "Blood: Run Tests That Reach This", "enablement": "editorLangId == blood && resourceScheme == file && isWorkspaceTrusted" }
     ],
+    "menus": {
+      "editor/context": [
+        { "command": "blood.runTestsThatReach", "when": "editorLangId == blood && resourceScheme == file && isWorkspaceTrusted", "group": "test" }
+      ]
+    },
     "configurationDefaults": {
       "[blood]": { "editor.formatOnType": true }
     },

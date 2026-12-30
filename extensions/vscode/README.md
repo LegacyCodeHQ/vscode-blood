@@ -59,6 +59,10 @@ seed. **Fuzz Blood tests** searches eligible tape-based tests with a candidate
 count or a time budget such as `30s` per test.
 Turn on **Continuous Run** in Testing to rerun selected tests when Blood
 files in their projects change on disk.
+To run only the tests that exercise a definition, put the cursor inside it and
+choose **Blood: Run Tests That Reach This** from the editor context menu or
+Command Palette. Blood includes tests that reach the definition through other
+calls.
 **Trace Blood test** displays VM events and any available stack frames in
 Test Results. **Trace Blood failure** runs the trace using the failure's
 recorded replay token.
