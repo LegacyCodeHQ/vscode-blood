@@ -32,9 +32,14 @@ export const manifestFields: Record<string, Record<string, string>> = {
   },
   Grant: {
     via: "Dependency path from a direct dependency to the package receiving the grant.",
+    source: "Required in Blood 0.0.27. Identifies the approved package as `.Blood` or `.Git { url, path? }`.",
     caps: "Capabilities approved for the transitive dependency.",
     allow_ffi: "Permit native code in this transitive dependency.",
     allow_callbacks: "Exact exported native callback names this transitive dependency may define.",
+  },
+  "GrantSource.Git": {
+    url: "Git repository URL of the approved transitive dependency.",
+    path: "Package directory inside the approved Git repository.",
   },
   Git: {
     url: "Git repository URL.",
@@ -51,6 +56,19 @@ export const manifestFields: Record<string, Record<string, string>> = {
     marks: "Marks that describe how the compiler loads the batch.",
     include: "Path patterns that select files for the batch.",
     exclude: "Path patterns that remove files from the batch.",
+  },
+  Ffi: {
+    symbols: "Native symbols this package can call.",
+    archives: "Prebuilt native archives pinned by target and SHA-256 checksum.",
+    common: "Native build and link settings shared by all targets.",
+    macos: "Additional native build and link settings for macOS.",
+    linux: "Additional native build and link settings for Linux.",
+    windows: "Additional native build and link settings for Windows.",
+  },
+  Archive: {
+    target: "Canonical Blood target name for this native archive.",
+    url: "HTTPS URL for the archive, ending in `.tar.gz` or `.zip`.",
+    sha256: "Expected SHA-256 checksum as 64 lowercase hexadecimal digits.",
   },
   Windows: {
     icon: "Package-relative icon file for the Windows binary.",
@@ -92,8 +110,9 @@ function scanManifest(file: string, source: string, offset: number) {
   for (const [index, token] of tokens.entries()) {
     const current = stack.at(-1);
     if (token.text === "{" || token.text === "[") {
+      const tag = token.text === "{" ? tokens[index - 1]?.text : undefined;
       const scope: RecordScope = {
-        tag: token.text === "{" ? tokens[index - 1]?.text : undefined,
+        tag: tag === "Git" && current?.tag === "Grant" ? "GrantSource.Git" : tag,
         delimiter: token.text, start: token.end, end: source.length, fields: [],
       };
       stack.push(scope);

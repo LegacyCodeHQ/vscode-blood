@@ -216,6 +216,16 @@ async function checkManifestEditing(root) {
   assert(fields.some(item => item.label === 'test_deps' && item.insertText === 'test_deps: '));
   assert(!fields.some(item => item.label === 'version'), 'existing manifest keys should be omitted');
   await replace(manifest, close, '    \n'.length, '');
+
+  const nested = '    ffi: Ffi { ar },\n    grants: [Grant { so }],\n';
+  await replace(manifest, close, 0, nested);
+  for (const [prefix, key] of [['ar }', 'archives'], ['so }', 'source']]) {
+    const items = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',
+      manifest.uri, manifest.positionAt(close + nested.indexOf(prefix) + 2));
+    assert(items.items.some(item => item.label === key && item.insertText === `${key}: `),
+      `expected manifest completion for ${key}`);
+  }
+  await replace(manifest, close, nested.length, '');
 }
 
 async function checkDependencyTasks(root) {
