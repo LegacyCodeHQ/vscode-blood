@@ -23,7 +23,7 @@ use lsp_types::request::{
     SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CodeActionKind, CodeActionOptions, CodeActionParams, CodeActionProviderCapability, DidCloseTextDocumentParams,
+    CodeActionKind, CodeActionOptions, CodeActionParams, CodeActionProviderCapability, CodeActionTriggerKind, DidCloseTextDocumentParams,
     CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionOptions, CompletionOptionsCompletionItem, CompletionParams, CompletionResponse, DocumentHighlight, Documentation, ImplementationProviderCapability,
     DocumentHighlightKind, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent, MarkupKind, DocumentHighlightParams, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, Range, ReferenceParams, ServerCapabilities,
     ParameterInformation, ParameterLabel, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
@@ -133,9 +133,12 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
         crossbeam_channel::never()
     };
 
-    let versioned_edits = params.capabilities.workspace.as_ref()
-        .and_then(|workspace| workspace.workspace_edit.as_ref())
-        .and_then(|edit| edit.document_changes).unwrap_or(false);
+    let workspace_edit = params.capabilities.workspace.as_ref()
+        .and_then(|workspace| workspace.workspace_edit.as_ref());
+    let versioned_edits = workspace_edit.and_then(|edit| edit.document_changes).unwrap_or(false);
+    let confirm_edits = workspace_edit.is_some_and(|edit| edit.change_annotation_support.is_some())
+        && params.capabilities.text_document.as_ref().and_then(|doc| doc.code_action.as_ref())
+            .and_then(|action| action.honors_change_annotations).unwrap_or(false);
     let mut workspace = Workspace::new();
     let colors = Highlights::new();
     for root in workspace_roots(&params) {
@@ -198,8 +201,18 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                         .and_then(|params| {
                             let uri = &params.text_document.uri;
                             let batch = compiler.as_ref()?.effect_diagnostics(uri)?;
-                            let document = workspace.document(&path_of(uri)?)?;
-                            Some(effect_fix::actions(document, batch, params))
+                            let path = path_of(uri)?;
+                            let document = workspace.document(&path)?;
+                            let invoked = params.context.trigger_kind == Some(CodeActionTriggerKind::INVOKED);
+                            let mut actions = effect_fix::actions(document, batch, params);
+                            if let Some(executable) = compiler_executable.as_deref().filter(|_| invoked && confirm_edits) {
+                                let propagated: Vec<_> = actions.iter().filter_map(|action| {
+                                    let diagnostic = action.diagnostics.as_ref()?.first()?;
+                                    effect_fix::propagate(&workspace, &path, diagnostic, executable)
+                                }).collect();
+                                actions.extend(propagated);
+                            }
+                            Some(actions)
                         }).unwrap_or_default();
                     connection.sender.send(Response::new_ok(request.id, actions).into())?;
                     continue;
@@ -477,7 +490,7 @@ fn rename(workspace: &Workspace, params: RenameParams, versioned: bool, compiler
         }
         validate_rename(workspace, &path, &rename.edits, executable)?;
     }
-    let mut by_file: HashMap<PathBuf, Vec<analysis::RenameEdit>> = HashMap::new();
+    let mut by_file: HashMap<PathBuf, Vec<analysis::SourceEdit>> = HashMap::new();
     for edit in rename.edits {
         by_file.entry(edit.target.path.clone()).or_default().push(edit);
     }
@@ -530,7 +543,7 @@ fn supports_uppercase_shorthand_bindings(executable: &OsStr) -> bool {
     matches!(parts.as_slice(), [Ok(major), Ok(minor), Ok(patch)] if (*major, *minor, *patch) >= (0, 0, 26))
 }
 
-static RENAME_VALIDATION_ID: AtomicU64 = AtomicU64::new(0);
+static VALIDATION_ID: AtomicU64 = AtomicU64::new(0);
 
 struct ValidationDirectory(PathBuf);
 
@@ -543,36 +556,11 @@ impl Drop for ValidationDirectory {
 fn validate_rename(
     workspace: &Workspace,
     from: &std::path::Path,
-    edits: &[analysis::RenameEdit],
+    edits: &[analysis::SourceEdit],
     executable: &OsStr,
 ) -> Result<(), &'static str> {
     let root = workspace.validation_root(from).ok_or("Compiler validation requires a workspace folder.")?;
-    let id = RENAME_VALIDATION_ID.fetch_add(1, Ordering::Relaxed);
-    let temporary = std::env::temp_dir().join(format!("blood-language-server-rename-{}-{id}", std::process::id()));
-    fs::create_dir(&temporary).map_err(|_| "Could not create a temporary workspace for rename validation.")?;
-    let temporary = ValidationDirectory(temporary);
-    let mut staged_locks = HashSet::new();
-    for (path, text) in workspace.documents_with_edits(edits) {
-        let relative = path.strip_prefix(root).map_err(|_| "Rename would validate a file outside this workspace folder.")?;
-        let destination = temporary.0.join(relative);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|_| "Could not stage the workspace for rename validation.")?;
-        }
-        fs::write(&destination, text).map_err(|_| "Could not stage the workspace for rename validation.")?;
-        if matches!(path.file_name().and_then(OsStr::to_str), Some("package.blood" | "workspace.blood")) {
-            let lock_path = path.with_file_name("package.lock");
-            if staged_locks.insert(lock_path.clone()) {
-                match fs::symlink_metadata(&lock_path) {
-                    Ok(metadata) if metadata.is_file() => {
-                        fs::copy(lock_path, destination.with_file_name("package.lock"))
-                            .map_err(|_| "Could not stage package.lock for rename validation.")?;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return Err("Could not read package.lock for rename validation."),
-                }
-            }
-        }
-    }
+    let temporary = stage_workspace(root, workspace.documents_with_edits(edits))?;
     let database = temporary.0.join("compiler-db");
     let output = Command::new(executable)
         .arg("--db").arg(database)
@@ -587,6 +575,39 @@ fn validate_rename(
         return Err("Blood rejected the renamed workspace; no edit was applied.");
     }
     Ok(())
+}
+
+fn stage_workspace(
+    root: &std::path::Path,
+    documents: impl IntoIterator<Item = (PathBuf, String)>,
+) -> Result<ValidationDirectory, &'static str> {
+    let id = VALIDATION_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary = std::env::temp_dir().join(format!("blood-language-server-check-{}-{id}", std::process::id()));
+    fs::create_dir(&temporary).map_err(|_| "Could not create a temporary workspace for compiler validation.")?;
+    let temporary = ValidationDirectory(temporary);
+    let mut staged_locks = HashSet::new();
+    for (path, text) in documents {
+        let relative = path.strip_prefix(root).map_err(|_| "Cannot validate a file outside this workspace folder.")?;
+        let destination = temporary.0.join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|_| "Could not stage the workspace for compiler validation.")?;
+        }
+        fs::write(&destination, text).map_err(|_| "Could not stage the workspace for compiler validation.")?;
+        if matches!(path.file_name().and_then(OsStr::to_str), Some("package.blood" | "workspace.blood")) {
+            let lock_path = path.with_file_name("package.lock");
+            if staged_locks.insert(lock_path.clone()) {
+                match fs::symlink_metadata(&lock_path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        fs::copy(lock_path, destination.with_file_name("package.lock"))
+                            .map_err(|_| "Could not stage package.lock for compiler validation.")?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err("Could not read package.lock for compiler validation."),
+                }
+            }
+        }
+    }
+    Ok(temporary)
 }
 
 fn workspace_symbols(workspace: &Workspace, query: &str) -> Vec<SymbolInformation> {

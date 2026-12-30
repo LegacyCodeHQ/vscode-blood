@@ -90,7 +90,9 @@ Quick Fix again if Blood reports another required field.
 
 With the standalone server and a Blood compiler configured, the Quick Fix
 menu can add a missing `needs` or `fails` entry to an ordinary top-level
-function. This propagates the requirement or failure to its callers.
+function. Choose **Propagate … to callers** to preview the edits across files.
+Blood validates the full edit in a temporary copy before offering it. Callers
+that already provide the service or catch the failure need no changes.
 
 To upgrade a Blood project from 0.0.23, update its dependencies with Blood
 0.0.24, then preview source changes with

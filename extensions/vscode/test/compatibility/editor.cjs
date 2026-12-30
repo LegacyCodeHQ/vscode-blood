@@ -48,7 +48,7 @@ async function checkIndentation(root) {
     return document.lineCount > 1;
   }, 'the focused test editor should receive the newline');
   assert.deepEqual(editor.selection.active, new vscode.Position(1, 4), 'opening brace should indent');
-  await vscode.commands.executeCommand('type', { text: 'let n = 1' });
+  await vscode.commands.executeCommand('type', { text: 'let n = 1u64' });
   await vscode.commands.executeCommand('type', { text: '\n' });
   await vscode.commands.executeCommand('type', { text: '}' });
   await until(() => document.lineAt(2).text === '}', 'typing a closing brace should align it with the opener');
@@ -169,6 +169,74 @@ async function checkEffectRows(document) {
     await until(() => !vscode.languages.getDiagnostics(document.uri)
       .some(d => d.severity === vscode.DiagnosticSeverity.Error), `adding ${row} should clear the compiler error`);
     await replace(document, original.length, document.getText().length - original.length, '');
+  }
+}
+
+async function checkEffectPropagation(root) {
+  const files = ['effect-leaf.blood', 'effect-callers.blood', 'effect-boundary.blood'];
+  for (const [code, row, sources, expected] of [
+    ['service_wiring', 'needs { effects.Store }', [
+      'service Store { fn read() -> u64 }\nlayer Live: Store { fn read() -> u64 { 42u64 } }\n'
+        + 'fn leaf() -> u64 { Store.read() }\n',
+      'fn middle() -> u64 { leaf() + leaf() }\nfn outer() -> u64 { middle() }\n',
+      'fn handled() -> u64 { provide { Live } { outer() } }\n',
+    ], ['leaf() -> u64 needs { effects.Store }', 'outer() -> u64 needs { effects.Store }']],
+    ['unhandled_failure', 'fails { effects.IoError }', [
+      'struct IoError {}\nstruct OtherError {}\n'
+        + 'fn raise_error() -> u64 fails { IoError } { fail IoError {} }\n'
+        + 'fn leaf() -> u64 { raise_error()? }\n',
+      'fn middle() -> u64 fails { OtherError } { let label = "é😀"; leaf() }\n'
+        + 'fn outer() -> u64 fails { OtherError } { middle()? }\n',
+      'fn handled() -> u64 { try { outer()? } catch { _ => 0u64 } }\n',
+    ], ['leaf() -> u64 fails { effects.IoError }', 'outer() -> u64 fails { OtherError, effects.IoError }']],
+  ]) {
+    const [leaf, callers, boundary] = await Promise.all(files.map(async (file, index) => {
+      const uri = vscode.Uri.joinPath(root, file);
+      const source = 'namespace effects;\n' + sources[index];
+      if (code === 'service_wiring') {
+        writeFileSync(uri.fsPath, source);
+        return vscode.workspace.openTextDocument(uri);
+      }
+      const document = await vscode.workspace.openTextDocument(uri);
+      await replace(document, 0, document.getText().length, source);
+      return document;
+    }));
+    await vscode.window.showTextDocument(leaf);
+    const availableActions = async () => {
+      const diagnostic = vscode.languages.getDiagnostics(leaf.uri).find(d => d.code === code);
+      if (!diagnostic) return;
+      try {
+        return await vscode.commands.executeCommand('vscode.executeCodeActionProvider',
+          leaf.uri, diagnostic.range, vscode.CodeActionKind.QuickFix.value);
+      } catch (error) {
+        if (error.name !== 'Canceled') throw error;
+      }
+    };
+    const title = `Propagate ${row} to callers`;
+    if (code === 'service_wiring') {
+      const unrelated = 'fn unrelated() -> u64 { Store.read() }\n';
+      const end = boundary.getText().length;
+      await replace(boundary, end, 0, unrelated);
+      const actions = await until(async () => {
+        const actions = await availableActions();
+        return actions?.some(action => action.title === `Add ${row} to function`) && actions;
+      }, 'expected the local fix while the workspace cannot validate');
+      assert(!actions.some(action => action.title === title), 'the workspace fix must not edit an unrelated diagnostic');
+      await replace(boundary, end, unrelated.length, '');
+    }
+    const fix = await until(async () => {
+      const actions = await availableActions();
+      return actions?.find(action => action.title === title && action.edit);
+    }, `expected a validated workspace fix for ${row}`);
+    assert.deepEqual(fix.edit.entries().map(([uri]) => uri.fsPath).sort(), [leaf.uri.fsPath, callers.uri.fsPath].sort());
+    // Apply the inspected edits directly in the smoke test. The normal quick fix opens a preview.
+    const reviewed = new vscode.WorkspaceEdit();
+    for (const [uri, edits] of fix.edit.entries()) reviewed.set(uri, edits);
+    assert(await vscode.workspace.applyEdit(reviewed));
+    assert(leaf.getText().includes(expected[0]));
+    assert(callers.getText().includes(expected[1]));
+    if (code === 'unhandled_failure') assert(callers.getText().includes('leaf()?'));
+    assert.equal(boundary.getText(), 'namespace effects;\n' + sources[2]);
   }
 }
 
@@ -348,6 +416,10 @@ exports.run = async function () {
   }
   await checkIndentation(root);
   verified += ', plus automatic closing-brace indentation';
+  if (!compilerOnly) {
+    await checkEffectPropagation(root);
+    verified += ', plus validated effect propagation through callers';
+  }
   await checkReachingTests(root);
   verified += ', plus running only tests that reach the cursor definition';
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';

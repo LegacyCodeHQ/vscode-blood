@@ -59,7 +59,7 @@ impl Document {
 }
 
 /// A place in a file, as a byte range.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Target {
     pub path: PathBuf,
     pub start: usize,
@@ -110,9 +110,9 @@ pub struct CallSignature {
     pub active_parameter: u32,
 }
 
-/// One syntax-aware replacement in a rename operation.
+/// One replacement in the original source.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenameEdit {
+pub struct SourceEdit {
     pub target: Target,
     pub replacement: String,
 }
@@ -120,7 +120,7 @@ pub struct RenameEdit {
 /// A verified edit plan and whether it must also pass a whole-workspace Blood compiler check
 /// before the edit is offered.
 pub struct RenameResult {
-    pub edits: Vec<RenameEdit>,
+    pub edits: Vec<SourceEdit>,
     pub requires_compiler: bool,
     pub requires_blood_0_0_26: bool,
 }
@@ -220,6 +220,29 @@ impl Workspace {
     /// Where the name at `offset` in `path` is declared.
     pub fn definition(&self, path: &Path, offset: usize) -> Vec<Target> {
         self.definitions_with_trait_origins(path, offset).0
+    }
+
+    /// Resolve a direct call reported by the compiler to a unique declaration.
+    pub(crate) fn call_at(&self, path: &Path, offset: usize) -> Option<(Target, std::ops::Range<usize>)> {
+        let document = self.document(path)?;
+        let mut node = document.tree.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        loop {
+            let call = match node.kind() {
+                "call_expr" | "generic_call_expr" | "call_block_expr" => Some(node),
+                "question_expr" => node.named_child(0).filter(|child| {
+                    matches!(child.kind(), "call_expr" | "generic_call_expr" | "call_block_expr")
+                }),
+                "block" | "fn_item" => return None,
+                _ => None,
+            };
+            if let Some(call) = call {
+                let callee = *dotted_names(call.child_by_field_name("function")?)?.last()?;
+                let resolved = self.definition(path, callee.start_byte());
+                let [target] = resolved.as_slice() else { return None; };
+                return Some((target.clone(), call.byte_range()));
+            }
+            node = node.parent()?;
+        }
     }
 
     pub fn definitions_with_trait_origins(&self, path: &Path, offset: usize) -> (Vec<Target>, Option<[Target; 2]>) {
@@ -578,7 +601,7 @@ impl Workspace {
                 }
             }
         }
-        let edits: Vec<RenameEdit> = affected.into_iter().map(|edit| {
+        let edits: Vec<SourceEdit> = affected.into_iter().map(|edit| {
             let document = self.document(&edit.path).expect("indexed rename location");
             let node = name_at(document, edit.start).expect("verified rename location");
             let shorthand = shorthand_field(node).is_some();
@@ -592,7 +615,7 @@ impl Workspace {
             } else {
                 new_name.to_string()
             };
-            RenameEdit { target: edit, replacement }
+            SourceEdit { target: edit, replacement }
         }).collect();
         let requires_compiler = requires_compiler || edits.iter().any(|edit| edit.replacement != new_name);
         Ok(RenameResult { edits, requires_compiler, requires_blood_0_0_26 })
@@ -639,16 +662,20 @@ impl Workspace {
         self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count()).map(PathBuf::as_path)
     }
 
-    pub fn documents_with_edits(&self, edits: &[RenameEdit]) -> Vec<(PathBuf, String)> {
-        self.documents.iter().map(|(path, document)| {
-            let mut text = document.text.clone();
-            let mut replacements: Vec<_> = edits.iter().filter(|edit| edit.target.path == *path).collect();
-            replacements.sort_by_key(|edit| std::cmp::Reverse(edit.target.start));
-            for edit in replacements {
-                text.replace_range(edit.target.start..edit.target.end, &edit.replacement);
-            }
-            (path.clone(), text)
+    pub fn documents_with_edits(&self, edits: &[SourceEdit]) -> Vec<(PathBuf, String)> {
+        self.documents.keys().filter_map(|path| {
+            self.document_with_edits(path, edits).map(|text| (path.clone(), text))
         }).collect()
+    }
+
+    pub fn document_with_edits(&self, path: &Path, edits: &[SourceEdit]) -> Option<String> {
+        let mut text = self.document(path)?.text.clone();
+        let mut replacements: Vec<_> = edits.iter().filter(|edit| edit.target.path == path).collect();
+        replacements.sort_by_key(|edit| std::cmp::Reverse(edit.target.start));
+        for edit in replacements {
+            text.replace_range(edit.target.start..edit.target.end, &edit.replacement);
+        }
+        Some(text)
     }
 
     pub fn can_edit_from(&self, from: &Path, destination: &Path) -> bool {
@@ -1229,7 +1256,7 @@ fn initializer_fields(document: &Document, node: Node, declarations: &[Declarati
 }
 
 /// The names in a path or member chain, in source order. A call breaks the chain.
-fn dotted_names(node: Node) -> Option<Vec<Node>> {
+pub(crate) fn dotted_names(node: Node) -> Option<Vec<Node>> {
     match node.kind() {
         "identifier" | "raw_identifier" => Some(vec![node]),
         "primary" => dotted_names(node.named_child(0)?),
