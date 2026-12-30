@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.28
+
+- The standalone server indexes workspaces in the background. Open files get
+  semantic highlighting and local navigation during startup, and workspace-wide
+  references and rename wait for the index. Closed files use less memory, and
+  common-name reference searches are faster.
+- The configured Blood compiler can infer unannotated local types for hover
+  and member completion.
+- Test Explorer adds optimized, guarded, sanitizer, and multi-seed runs.
+  Replay the original or smallest failing input, copy the replay command, and
+  preview and apply updates to expected text from failed tests.
+- Verified compatibility with Blood v0.0.28. Its editor grammars match v0.0.27.
+
 ## 0.0.27
 
 - Added inferred local type hints, call signature help, Go to Type Definition,
