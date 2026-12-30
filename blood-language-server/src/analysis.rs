@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -22,10 +24,18 @@ pub struct Document {
 
 impl Document {
     pub fn parse(text: String) -> Document {
+        Self::parse_with(&mut Self::parser(), text)
+    }
+
+    fn parser() -> Parser {
         let mut parser = Parser::new();
         parser
             .set_language(&crate::grammar::LANGUAGE.into())
             .expect("the Blood grammar loads");
+        parser
+    }
+
+    fn parse_with(parser: &mut Parser, text: String) -> Document {
         let tree = parser.parse(&text, None).expect("parsing returns a tree");
         let mut line_starts = vec![0];
         line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
@@ -176,6 +186,21 @@ struct FileIndex {
     fingerprint: u64,
 }
 
+impl FileIndex {
+    fn new(path: &Path, document: &Document) -> Self {
+        let mut declarations = Vec::new();
+        let items = named_children(document.tree.root_node());
+        let namespace = document_namespace(document);
+        collect_declarations(path, document, &items, &namespace, &mut declarations);
+        let has_implementations = items.iter().any(|item| matches!(item.kind(), "impl_item" | "layer_item"));
+        let implementations = items.into_iter().filter(|item| item.kind() == "impl_item")
+            .filter_map(|item| index_impl(path, document, item, &namespace)).collect();
+        Self {
+            declarations, implementations, has_implementations, fingerprint: fingerprint(&document.text),
+        }
+    }
+}
+
 struct IndexedImpl {
     receiver: String,
     trait_path: String,
@@ -212,29 +237,18 @@ impl Workspace {
         }
     }
 
-    fn index(&mut self, path: &Path, document: &Document) {
-        let mut declarations = Vec::new();
-        collect_declarations(path, document, &mut declarations);
-        let items = named_children(document.tree.root_node());
-        let has_implementations = items.iter().any(|item| matches!(item.kind(), "impl_item" | "layer_item"));
-        let namespace = document_namespace(document);
-        let implementations = items.into_iter().filter(|item| item.kind() == "impl_item")
-            .filter_map(|item| index_impl(path, document, item, &namespace)).collect();
-        self.index.insert(path.to_path_buf(), FileIndex {
-            declarations, implementations, has_implementations, fingerprint: fingerprint(&document.text),
-        });
-        self.declarations.take();
-    }
-
     pub fn set(&mut self, path: PathBuf, text: String) {
         self.open.remove(&path);
-        self.index(&path, &Document::parse(text));
+        let index = FileIndex::new(&path, &Document::parse(text));
+        self.index.insert(path, index);
+        self.declarations.take();
     }
 
     pub fn set_open(&mut self, path: PathBuf, text: String, version: i32) {
         let mut document = Document::parse(text);
         document.version = Some(version);
-        self.index(&path, &document);
+        self.index.insert(path.clone(), FileIndex::new(&path, &document));
+        self.declarations.take();
         self.open.insert(path, Arc::new(document));
     }
 
@@ -314,22 +328,33 @@ impl Workspace {
     }
 
     fn load(&mut self, root: &Path, hidden: bool) {
-        let Ok(entries) = fs::read_dir(root) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if (name.starts_with('.') && !hidden) || name == ".git" || name == "node_modules" || name == "target" {
-                continue;
-            }
-            if path.is_dir() {
-                self.load(&path, hidden);
-            } else if name.ends_with(".blood") {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    self.set(path, text);
+        let mut paths = Vec::new();
+        collect_source_paths(root, hidden, &mut paths);
+
+        // Limit the number of live syntax trees, even on hosts with many cores.
+        let workers = thread::available_parallelism().map_or(1, |count| count.get())
+            .min(4).min(paths.len());
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
+                let mut parser = Document::parser();
+                let mut indexed = Vec::new();
+                while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Ok(text) = fs::read_to_string(path) {
+                        let document = Document::parse_with(&mut parser, text);
+                        indexed.push((path, FileIndex::new(path, &document)));
+                    }
+                }
+                indexed
+            })).collect();
+            for worker in workers {
+                for (path, index) in worker.join().expect("source indexing worker completes") {
+                    self.open.remove(path);
+                    self.index.insert(path.clone(), index);
                 }
             }
-        }
+        });
+        self.declarations.take();
     }
 
     /// Where the name at `offset` in `path` is declared.
@@ -1252,6 +1277,23 @@ impl Workspace {
     }
 }
 
+fn collect_source_paths(root: &Path, hidden: bool, paths: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with('.') && !hidden) || matches!(name.as_ref(), ".git" | "node_modules" | "target") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_source_paths(&path, hidden, paths);
+        } else if name.ends_with(".blood") {
+            paths.push(path);
+        }
+    }
+}
+
 /// Source revisions for staging a compiler invocation one file at a time.
 pub struct WorkspaceSnapshot {
     files: Vec<(PathBuf, SnapshotSource)>,
@@ -1906,12 +1948,8 @@ fn collect_fields(path: &Path, document: &Document, container: Node, owner: &str
     }
 }
 
-fn collect_declarations(path: &Path, document: &Document, out: &mut Vec<Declaration>) {
-    let root = document.tree.root_node();
-    let mut cursor = root.walk();
-    let items: Vec<Node> = root.named_children(&mut cursor).collect();
-    let file_namespace = document_namespace(document);
-    for item in items {
+fn collect_declarations(path: &Path, document: &Document, items: &[Node], file_namespace: &Option<String>, out: &mut Vec<Declaration>) {
+    for &item in items {
         let names = declaration_names(item);
         let Some(&last) = names.last() else { continue };
         let segments: Vec<_> = names.iter().map(|name| strip_raw(document.text_of(*name)).to_string()).collect();
@@ -2035,6 +2073,30 @@ mod tests {
             w.set(PathBuf::from(path), text.to_string());
         }
         w
+    }
+
+    #[test]
+    fn loading_a_directory_indexes_closed_readable_sources() {
+        let root = std::env::temp_dir().join(format!("blood-index-sources-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = crate::ValidationDirectory(root.canonicalize().unwrap());
+        fs::create_dir(root.0.join("nested")).unwrap();
+        fs::create_dir(root.0.join(".hidden")).unwrap();
+        for index in 0..8 {
+            fs::write(root.0.join(format!("nested/source{index}.blood")), format!("fn source{index}() {{}}")).unwrap();
+        }
+        fs::write(root.0.join("root.blood"), "fn root() {}").unwrap();
+        fs::write(root.0.join(".hidden/ignored.blood"), "fn ignored() {}").unwrap();
+        fs::write(root.0.join("invalid.blood"), [0xff]).unwrap();
+
+        let mut workspace = Workspace::new();
+        assert!(workspace.declarations().is_empty());
+        workspace.load_dir(&root.0);
+
+        assert!(workspace.open.is_empty());
+        assert_eq!(workspace.len(), 9);
+        assert_eq!(workspace.declarations().len(), 9);
+        assert!(workspace.declarations().iter().any(|item| item.name == "source7"));
     }
 
     #[test]
