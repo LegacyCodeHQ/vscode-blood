@@ -1,6 +1,9 @@
 export const fixedTestProfiles = [
   { name: "Run Optimized", args: ["--release"] },
   { name: "Run with Guard Pages", args: ["--guard"] },
+  { name: "Run with AddressSanitizer", args: ["--asan"] },
+  { name: "Run with ThreadSanitizer", args: ["--tsan"] },
+  { name: "Run with UndefinedBehaviorSanitizer", args: ["--ubsan"] },
 ] as const;
 
 export function testProfileArgs(profile: "seed" | "fuzz", input: string): string[] | undefined {
