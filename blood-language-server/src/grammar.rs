@@ -45,4 +45,16 @@ priv fn parser_parity() {
         assert!(sexp.contains("(applied_expr"), "generic-applied value was not recognized: {sexp}");
         assert!(sexp.contains("(call_block_expr"), "typed trailing closure was not recognized: {sexp}");
     }
+
+    #[test]
+    fn parses_dotted_tagged_strings_with_interpolation() {
+        let source = r#"fn render(x: u64) { http.html"<p>$x</p>" }"#;
+        let mut parser = Parser::new();
+        parser.set_language(&LANGUAGE.into()).expect("Blood grammar loads");
+        let tree = parser.parse(source, None).expect("parsing returns a tree");
+        let sexp = tree.root_node().to_sexp();
+        assert!(!tree.root_node().has_error(), "{sexp}");
+        assert!(sexp.contains("(tagged_string"), "{sexp}");
+        assert!(sexp.contains("(interpolation_name"), "{sexp}");
+    }
 }
