@@ -50,9 +50,10 @@ window to use Blood's built-in `blood lsp` directly. In that mode,
 
 Open a Blood project and use the **Testing** view or gutter icons to run
 individual tests, files, or the project suite. The extension runs the
-compiler on saved sources. Select **Replay Blood failure** to rerun a failed
-case when Blood returned a replay token. Set `blood.compiler.path` if Blood
-is installed somewhere outside PATH.
+compiler on saved sources. Select **Replay Blood failure** to rerun the
+original failing input, or **Replay Smallest Failing Input** to use the
+reduced input if Blood found one. Set `blood.compiler.path` if Blood is
+installed somewhere outside PATH.
 
 Use **Run Blood tests with seed** to reproduce a test with a specific integer
 seed. Use **Run with More Seeds** to run eligible tests with a seed count such

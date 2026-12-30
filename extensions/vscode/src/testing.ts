@@ -7,6 +7,7 @@ import { supportsTestExport } from "./debugTest";
 import { reachingTarget, reachingTestNames } from "./reachingTests";
 import { bloodExecutable, bloodProject, bloodSourceFiles, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { fixedTestProfiles, testProfileArgs } from "./testProfileArgs";
+import { recordTestReplay, replayTestArguments, type ReplayInput, type ReplayWitnesses, type TestReplay, type TestReplayMode } from "./testReplay";
 import { formatTestTrace, type TestTrace } from "./testTrace";
 
 interface TestEntry {
@@ -16,19 +17,18 @@ interface TestEntry {
 
 interface Choice {
   name: string;
+  engine?: string;
   refusal?: string;
-  observation?: TestTrace & {
+  observation?: TestTrace & ReplayWitnesses & {
     stop: string;
     detail?: string;
     stdout?: string;
     stderr?: string;
     rerun?: string;
-    reduced?: string;
-    original?: string;
   };
 }
 
-interface TestReport {
+interface TestReport extends TestReplayMode {
   choices?: Choice[];
   exclusions?: { name: string; why: string }[];
   refusals?: { name: string; why: string }[];
@@ -39,11 +39,11 @@ interface Case {
   root: Uri;
   name: string;
   item: TestItem;
-  token?: string;
+  replay?: TestReplay;
 }
 
 interface RunOptions {
-  replay?: boolean;
+  replay?: ReplayInput;
   trace?: boolean;
   args?: readonly string[];
   continuous?: { paths: ReadonlySet<string>; snapshots: Map<string, string> };
@@ -67,7 +67,6 @@ async function fileStamp(path: string): Promise<string | undefined | null> {
 
 function reportCase(run: TestRun, test: Case, choice?: Choice, trace = false): void {
   const observation = choice?.observation;
-  test.token = [observation?.reduced, observation?.original].find(token => token?.startsWith("bt1_"));
   for (const text of [observation?.stdout, observation?.stderr, observation?.rerun,
     trace ? formatTestTrace(observation) : undefined]) {
     if (text) run.appendOutput(text.replace(/\r?\n/g, "\r\n") + "\r\n", undefined, test.item);
@@ -142,7 +141,7 @@ export function registerTesting(): Disposable {
             const line = file.source.slice(0, offset).split("\n").length - 1;
             item.range = new Range(line, 0, line, 0);
           }
-          nextCases.set(id, { root, name: entry.name, item, token: cases.get(id)?.token });
+          nextCases.set(id, { root, name: entry.name, item });
           file.item.children.add(item);
         }
       } catch (error) {
@@ -157,6 +156,7 @@ export function registerTesting(): Disposable {
         (known ?? project).error = String(error);
       }
     }
+    for (const test of nextCases.values()) test.replay = cases.get(test.item.id)?.replay;
     cases.clear();
     for (const test of nextCases.values()) cases.set(test.item.id, test);
     controller.items.replace(projects);
@@ -255,9 +255,18 @@ export function registerTesting(): Disposable {
         for (const test of group) run.enqueued(test.item);
       }
       for (const group of groups.values()) {
-        const { root, token } = group[0];
-        if (abort.signal.aborted || (replay && !token)) {
+        const { root } = group[0];
+        if (abort.signal.aborted) {
           for (const test of group) run.skipped(test.item);
+          continue;
+        }
+        const replayArgs = replay && replayTestArguments(group[0].replay, replay, trace);
+        if (replay && !replayArgs) {
+          const message = replay === "reduced"
+            ? "Blood did not report a reduced input for this test.\r\n"
+            : "Blood did not report a replay token for this test.\r\n";
+          run.appendOutput(message, undefined, group[0].item);
+          run.skipped(group[0].item);
           continue;
         }
         const compiler = bloodExecutable(root);
@@ -271,8 +280,8 @@ export function registerTesting(): Disposable {
         }
         for (const test of group) run.started(test.item);
         try {
-          const selection = replay ? ["--replay", token!] : trace ? [group[0].name] :
-            ["--exact", ...group.flatMap(test => ["-k", test.name])];
+          const selection = replayArgs || (trace ? [group[0].name] :
+            ["--exact", ...group.flatMap(test => ["-k", test.name])]);
           const args = [...(trace ? ["--trace"] : []), ...profileArgs, ...selection];
           const report = JSON.parse(await runBlood(compiler, ["test", "--json", ...args], root.fsPath, abort.signal)) as TestReport;
           if (!report.choices) throw new Error(report.message || "Blood did not return test results.");
@@ -286,6 +295,8 @@ export function registerTesting(): Disposable {
               run.appendOutput(reason + "\r\n", undefined, test.item);
               run.skipped(test.item);
             } else {
+              const current = cases.get(test.item.id);
+              if (!replay && current) current.replay = recordTestReplay(choice?.observation, choice?.engine, report);
               reportCase(run, test, choice ?? { name: test.name, refusal: refusals.get(test.name) ?? refusals.get("request") }, trace);
             }
           }
@@ -409,7 +420,9 @@ export function registerTesting(): Disposable {
 
   controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) =>
     request.continuous ? runContinuously(request, token) : runTests(request, token), true, undefined, true);
-  controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, { replay: true }));
+  controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, { replay: "original" }));
+  controller.createRunProfile("Replay Smallest Failing Input", TestRunProfileKind.Run, (request, token) =>
+    runTests(request, token, { replay: "reduced" }));
   for (const { name, args } of fixedTestProfiles) {
     controller.createRunProfile(name, TestRunProfileKind.Run, (request, token) => runTests(request, token, { args }));
   }
@@ -442,7 +455,7 @@ export function registerTesting(): Disposable {
     if (args) await runTests(request, token, { trace: true, args });
   });
   controller.createRunProfile("Trace Blood failure", TestRunProfileKind.Run, (request, token) =>
-    runTests(request, token, { replay: true, trace: true }));
+    runTests(request, token, { replay: "original", trace: true }));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const schedule = () => {
     // After the explorer has been opened, keep its view in sync with saved sources.
