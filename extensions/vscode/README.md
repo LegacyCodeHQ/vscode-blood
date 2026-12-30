@@ -59,6 +59,11 @@ and choose **Copy Replay Command**. If Blood found a smaller input, choose
 which case to copy. Run the command from the test's project folder using the
 same Blood toolchain. On Windows the command is quoted for PowerShell.
 
+For a failed `std.test.expect` comparison, right-click the failure message in
+Test Results and choose **Update Expected Text**. The extension verifies the
+selected test in a temporary project, then shows the source diff. Choose
+**Apply Snapshot Update** to save the change and rerun the selected test.
+
 Use **Run Blood tests with seed** to reproduce a test with a specific integer
 seed. Use **Run with More Seeds** to run eligible tests with a seed count such
 as `200`, starting at zero, or with a range such as `42:200`, starting at 42.

@@ -1,6 +1,7 @@
-import { basename, isAbsolute, relative } from "node:path";
-import { stat } from "node:fs/promises";
-import { CancellationToken, CancellationTokenSource, Disposable, Location, ProgressLocation, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, commands, env, tests, window, workspace } from "vscode";
+import { randomUUID } from "node:crypto";
+import { basename, isAbsolute, join, relative } from "node:path";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { CancellationToken, CancellationTokenSource, Disposable, Location, ProgressLocation, Range, TestItem, TestMessage, TestRun, TestRunProfile, TestRunProfileKind, TestRunRequest, TestTag, Uri, WorkspaceEdit, commands, env, tests, window, workspace } from "vscode";
 import { changedTestFiles, continuousTests, continuousTestSelection } from "./continuousTests";
 import { debugBloodTest } from "./debug";
 import { supportsTestExport } from "./debugTest";
@@ -8,6 +9,7 @@ import { reachingTarget, reachingTestNames } from "./reachingTests";
 import { bloodExecutable, bloodProject, bloodSourceFiles, projectRoots, runBlood, saveBloodProject } from "./toolchain";
 import { fixedTestProfiles, testProfileArgs } from "./testProfileArgs";
 import { recordTestReplay, replayTestArguments, replayTestCommand, type ReplayInput, type ReplayWitnesses, type TestReplay, type TestReplayMode } from "./testReplay";
+import { isSnapshotMismatch, previewTestSnapshot, SNAPSHOT_MESSAGE } from "./testSnapshot";
 import { formatTestTrace, type TestTrace } from "./testTrace";
 
 interface TestEntry {
@@ -76,6 +78,7 @@ function reportCase(run: TestRun, test: Case, choice?: Choice, trace = false): v
   } else {
     const message = new TestMessage(observation?.detail || choice?.refusal || observation?.stop || "Blood did not report a result for this test.");
     if (test.item.uri && test.item.range) message.location = new Location(test.item.uri, test.item.range);
+    if (isSnapshotMismatch(observation?.detail)) message.contextValue = SNAPSHOT_MESSAGE;
     run.failed(test.item, message);
   }
 }
@@ -439,6 +442,65 @@ export function registerTesting(): Disposable {
     }
   });
 
+  const previews = new Map<string, string>();
+  const snapshotProvider = workspace.registerTextDocumentContentProvider("blood-snapshot-preview", {
+    provideTextDocumentContent: uri => previews.get(uri.toString()),
+  });
+  const updateSnapshot = commands.registerCommand("blood.updateExpectedText", async ({ test: item }: { test?: TestItem } = {}) => {
+    const test = item && cases.get(item.id);
+    if (!workspace.isTrusted || !test) return;
+    const compiler = bloodExecutable(test.root);
+    if (!compiler) {
+      void window.showErrorMessage("Blood compiler not found.");
+      return;
+    }
+    const cancellation = new CancellationTokenSource();
+    const abort = new AbortController();
+    const listener = cancellation.token.onCancellationRequested(() => abort.abort());
+    let preview: Uri | undefined;
+    try {
+      const root = await realpath(test.root.fsPath);
+      const change = await window.withProgress({
+        location: ProgressLocation.Notification, title: "Preparing Blood snapshot update", cancellable: true,
+      }, async (_progress, token) => {
+        const cancel = token.onCancellationRequested(() => cancellation.cancel());
+        if (token.isCancellationRequested) cancellation.cancel();
+        try {
+          return await previewTestSnapshot(root, test.name, (args, cwd) => runBlood(compiler, args, cwd, abort.signal));
+        } finally {
+          cancel.dispose();
+        }
+      });
+      if (abort.signal.aborted) return;
+      const file = join(root, change.path);
+      const uri = Uri.file(join(test.root.fsPath, change.path));
+      const document = await workspace.openTextDocument(uri);
+      const ensureUnchanged = async () => {
+        if (await realpath(file) !== file || await readFile(file, "utf8") !== change.before ||
+            document.isDirty || document.getText() !== change.before) {
+          throw new Error("The snapshot source changed. Save the file and preview the update again.");
+        }
+      };
+      await ensureUnchanged();
+      preview = uri.with({ scheme: "blood-snapshot-preview", query: randomUUID() });
+      previews.set(preview.toString(), change.after);
+      await commands.executeCommand("vscode.diff", uri, preview, `Update Expected Text (${basename(change.path)})`);
+      const apply = "Apply Snapshot Update";
+      if (await window.showInformationMessage("Apply the snapshot change shown in the diff?", apply) !== apply) return;
+      await ensureUnchanged();
+      const edit = new WorkspaceEdit();
+      edit.replace(uri, new Range(document.positionAt(0), document.positionAt(change.before.length)), change.after);
+      if (!await workspace.applyEdit(edit) || !await document.save()) throw new Error("Could not save the snapshot update.");
+      await runTests(new TestRunRequest([test.item]), cancellation.token);
+    } catch (error) {
+      if (!abort.signal.aborted) void window.showErrorMessage(`Blood snapshot: ${String(error)}`);
+    } finally {
+      if (preview) previews.delete(preview.toString());
+      listener.dispose();
+      cancellation.dispose();
+    }
+  });
+
   controller.createRunProfile("Run Blood tests", TestRunProfileKind.Run, (request, token) =>
     request.continuous ? runContinuously(request, token) : runTests(request, token), true, undefined, true);
   controller.createRunProfile("Replay Blood failure", TestRunProfileKind.Run, (request, token) => runTests(request, token, { replay: "original" }));
@@ -484,7 +546,8 @@ export function registerTesting(): Disposable {
     clearTimeout(timer);
     timer = setTimeout(() => void discover().catch(error => window.showWarningMessage(String(error))), 350);
   };
-  return Disposable.from(controller, reaching, copyReplay, watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
+  return Disposable.from(controller, reaching, copyReplay, snapshotProvider, updateSnapshot, watcher,
+    watcher.onDidCreate(schedule), watcher.onDidChange(schedule),
     watcher.onDidDelete(schedule), workspace.onDidChangeWorkspaceFolders(schedule), { dispose: () => {
       clearTimeout(timer);
       for (const session of continuousSessions) session.cancel();

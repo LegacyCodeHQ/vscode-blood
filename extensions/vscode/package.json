@@ -86,7 +86,8 @@
       { "command": "blood.saveProject", "title": "Blood: Save Project", "enablement": "editorLangId == blood" },
       { "command": "blood.runProject", "title": "Blood: Run Project", "enablement": "editorLangId == blood" },
       { "command": "blood.runTestsThatReach", "title": "Blood: Run Tests That Reach This", "enablement": "editorLangId == blood && resourceScheme == file && isWorkspaceTrusted" },
-      { "command": "blood.copyReplayCommand", "title": "Copy Replay Command" }
+      { "command": "blood.copyReplayCommand", "title": "Copy Replay Command" },
+      { "command": "blood.updateExpectedText", "title": "Update Expected Text" }
     ],
     "menus": {
       "editor/context": [
@@ -95,8 +96,12 @@
       "testing/item/context": [
         { "command": "blood.copyReplayCommand", "when": "controllerId == blood && testId =~ /^\\[/ && isWorkspaceTrusted" }
       ],
+      "testing/message/context": [
+        { "command": "blood.updateExpectedText", "when": "testMessage == blood.snapshotMismatch && isWorkspaceTrusted" }
+      ],
       "commandPalette": [
-        { "command": "blood.copyReplayCommand", "when": "false" }
+        { "command": "blood.copyReplayCommand", "when": "false" },
+        { "command": "blood.updateExpectedText", "when": "false" }
       ]
     },
     "configurationDefaults": {
