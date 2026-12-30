@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const { existsSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
+const { execFileSync, spawnSync } = require('node:child_process');
+const { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } = require('node:fs');
+const { basename, dirname, join } = require('node:path');
 const vscode = require('vscode');
 
 async function until(find, message) {
@@ -307,6 +308,81 @@ async function checkDependencyTasks(root) {
   }
 }
 
+async function checkDependencyQuickFixes(root) {
+  const manifest = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'package.blood'));
+  if (manifest.isDirty) await manifest.save();
+  await vscode.window.showTextDocument(manifest);
+  const lock = vscode.Uri.joinPath(root, 'package.lock').fsPath;
+  const originalLock = readFileSync(lock, 'utf8');
+  const config = vscode.workspace.getConfiguration('blood', root);
+  const compilerSetting = config.inspect('compiler.path').workspaceValue;
+  async function find(title, document = manifest) {
+    const position = new vscode.Position(0, 0);
+    const actions = await vscode.commands.executeCommand('vscode.executeCodeActionProvider',
+      document.uri, new vscode.Range(position, position), vscode.CodeActionKind.QuickFix.value);
+    const fix = actions.find(action => action.title === title);
+    assert.equal(fix?.command?.command, 'blood.repairDependencies', `expected the ${title} command`);
+    assert.equal(fix.edit, undefined);
+    return fix.command;
+  }
+  async function run(command, action, expectedArgs) {
+    let completed;
+    const listener = vscode.tasks.onDidEndTaskProcess(event => {
+      if (event.execution.task.definition.action === action) completed = event;
+    });
+    try {
+      await vscode.commands.executeCommand(command.command, ...command.arguments);
+      const end = await until(() => completed, `the ${action} task did not finish`);
+      assert.equal(end.exitCode, 0);
+      assert.equal(end.execution.task.execution.options.cwd, root.fsPath);
+      assert.deepEqual(end.execution.task.execution.args, expectedArgs);
+    } finally {
+      listener.dispose();
+    }
+  }
+
+  try {
+    unlinkSync(lock);
+    const missing = await find('Refresh dependency lock');
+    assert(!existsSync(lock), 'opening Quick Fix must not create a lock');
+    await run(missing, 'pkg-lock', ['pkg', 'lock']);
+    assert.equal(readFileSync(lock, 'utf8'), originalLock);
+
+    const stale = originalLock.replace(/(commit: ")[a-f\d]+"/, '$1' + 'a'.repeat(40) + '"');
+    assert.notEqual(stale, originalLock, 'the fixture lock should contain a commit pin');
+    writeFileSync(lock, stale);
+    const lockDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(lock));
+    const outdated = await find('Refresh dependency lock', lockDocument);
+    assert.equal(readFileSync(lock, 'utf8'), stale, 'opening Quick Fix must not overwrite a lock');
+    await run(outdated, 'pkg-lock', ['pkg', 'lock']);
+    assert.equal(readFileSync(lock, 'utf8'), originalLock);
+
+    // Give only the quick fix and its task a cold cache. The editor compiler
+    // continues using its own warm cache, so it cannot mask the refusal.
+    const wrapper = join(dirname(root.fsPath), `dependency-compiler-${basename(root.fsPath)}.sh`);
+    writeFileSync(wrapper, [
+      '#!/bin/sh',
+      'export BLOOD_PKG_CACHE="$0.cache"',
+      'export BLOOD_CACHE_DIR="$0.build"',
+      'exec "$BLOOD_COMPILER" "$@"',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    await config.update('compiler.path', wrapper, vscode.ConfigurationTarget.Workspace);
+    const cold = spawnSync(wrapper, ['--frozen', 'check', '--json'], { cwd: root.fsPath, encoding: 'utf8' });
+    assert.match(cold.stdout, /run blood pkg fetch/, cold.stderr || cold.stdout || 'expected a cold-cache diagnostic');
+    const fetch = await find('Fetch dependencies');
+    assert(!existsSync(wrapper + '.cache'), 'opening Quick Fix must not populate the dependency cache');
+    await run(fetch, 'pkg-fetch', ['pkg', 'fetch']);
+    assert(existsSync(wrapper + '.cache'));
+    assert.equal(readFileSync(lock, 'utf8'), originalLock);
+  } finally {
+    await config.update('compiler.path', compilerSetting, vscode.ConfigurationTarget.Workspace);
+    if (!existsSync(lock) || readFileSync(lock, 'utf8') !== originalLock) {
+      writeFileSync(lock, originalLock);
+    }
+  }
+}
+
 async function checkReachingTests(root) {
   const uri = vscode.Uri.joinPath(root, 'reachability.blood');
   writeFileSync(uri.fsPath, 'namespace compat;\n');
@@ -479,6 +555,8 @@ exports.run = async function () {
   }
   await checkReachingTests(root);
   verified += ', plus running only tests that reach the cursor definition';
+  await checkDependencyQuickFixes(root);
+  verified += ', plus dependency repair quick fixes';
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';
   writeFileSync(process.env.BLOOD_COMPAT_EDITOR_RESULT,
     `VS Code ${vscode.version}: ${backend} passed ${verified}.\n`);

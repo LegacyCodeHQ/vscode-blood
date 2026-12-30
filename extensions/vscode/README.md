@@ -116,6 +116,11 @@ packages in a read-only editor. It uses the compiler's existing package cache.
 Use completion in `package.blood` or `workspace.blood` to see available
 fields, and hover over a field name to read its description.
 
+Open **Quick Fix** in the saved manifest or lockfile when Blood reports a
+missing cached dependency or a lockfile that no longer matches the manifest.
+Choose **Fetch dependencies** or **Refresh dependency lock** to run the repair
+task for that project. Inspecting quick fixes uses a frozen compiler check.
+
 Use **Tasks: Run Task** and choose **Blood: Fetch dependencies** to populate
 the package cache from the lockfile, or **Blood: Refresh dependency lock**
 after saving dependency changes to the manifest.

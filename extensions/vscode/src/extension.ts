@@ -1,5 +1,5 @@
 import { ProgressLocation, Uri, commands, window, workspace, type ExtensionContext } from "vscode";
-import { HoverRequest, LanguageClient, Message, PublishDiagnosticsNotification, type LanguageClientOptions,
+import { DidSaveTextDocumentNotification, HoverRequest, LanguageClient, Message, PublishDiagnosticsNotification, type LanguageClientOptions,
   type PublishDiagnosticsParams, type ServerOptions } from "vscode-languageclient/node";
 import { compilerServer, findOnPath, installServer, releaseUrl, SERVER_VERSION, target } from "./server";
 
@@ -41,7 +41,15 @@ export async function activate(context: ExtensionContext): Promise<void> {
   context.subscriptions.push(standardLibrary.provider, packages.provider);
   const librarySchemes = new Set([STANDARD_LIBRARY_SCHEME, PACKAGE_SOURCE_SCHEME]);
   context.subscriptions.push(registerTesting(), registerLint(compilerFixDiagnostics), registerManifestEditing(),
-    registerDebugging(), registerIndentation(), registerTasks(),
+    registerDebugging(), registerIndentation(), registerTasks(root => {
+      // A package task can change the compiler's inputs without saving an editor buffer.
+      const document = workspace.textDocuments.find(document => !document.isDirty && document.languageId === "blood" &&
+        document.uri.scheme === "file" && document.uri.path.startsWith(root.path + "/"));
+      if (document) {
+        void client?.sendNotification(DidSaveTextDocumentNotification.type,
+          { textDocument: { uri: document.uri.toString() } }).catch(() => {});
+      }
+    }),
     commands.registerCommand("blood.saveProject", async () => {
       const active = window.activeTextEditor?.document;
       const root = active && await bloodProject(active.uri);
