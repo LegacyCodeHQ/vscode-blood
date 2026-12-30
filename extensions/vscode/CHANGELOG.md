@@ -8,6 +8,7 @@
   common-name reference searches are faster.
 - The configured Blood compiler can infer unannotated local types for hover
   and member completion.
+- Typing a leading dot offers variants when the context identifies the enum.
 - Test Explorer adds optimized, guarded, sanitizer, and multi-seed runs.
   Replay the original or smallest failing input, copy the replay command, and
   preview and apply updates to expected text from failed tests.

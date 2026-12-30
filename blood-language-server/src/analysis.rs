@@ -948,8 +948,10 @@ impl Workspace {
     /// type's members, or a namespace's declarations.
     fn member_completions(&self, document: &Document, dot: usize) -> Vec<Completion> {
         let (start, segments) = member_path(document, dot);
-        let Some((first, rest)) = segments.split_first() else { return vec![] };
         let declarations = self.declarations();
+        let Some((first, rest)) = segments.split_first() else {
+            return leading_dot_completions(document, dot, declarations);
+        };
         if let Some(binding) = member_binding(document, start, first) {
             let Some(receiver) = self.local_member_receiver(document, binding, rest, declarations) else {
                 return vec![];
@@ -1593,13 +1595,87 @@ fn match_subject_enum<'a>(document: &Document, subject: Node, declarations: &'a 
         return None;
     }
     let ty = binding_type(document, binding)?;
-    let path = type_path_head(&ty)?;
+    unique_enum(&ty, declarations)
+}
+
+fn unique_enum<'a>(ty: &str, declarations: &'a [Declaration]) -> Option<&'a Declaration> {
+    let path = type_path_head(ty)?;
     let mut types = declarations.iter().filter(|item| {
         matches!(item.kind, Kind::Enum | Kind::Struct)
             && matches_type_path(path, &item.name, item.namespace.as_deref())
     });
     let item = types.next()?;
     (item.kind == Kind::Enum && types.next().is_none()).then_some(item)
+}
+
+fn leading_dot_completions(document: &Document, dot: usize, declarations: &[Declaration]) -> Vec<Completion> {
+    let Some(token) = document.tree.root_node().descendant_for_byte_range(dot, dot + 1) else {
+        return vec![];
+    };
+    if token.kind() != "." {
+        return vec![];
+    }
+    // A bare dot has no variant node yet. Supply a temporary name so we can
+    // inspect the same tree shape used for a partially typed variant.
+    let repaired = if token.parent().is_some_and(|parent| parent.kind() == "implicit_variant") {
+        None
+    } else {
+        let mut text = document.text.clone();
+        text.insert_str(dot + 1, "BloodLspVariant");
+        Some(Document::parse(text))
+    };
+    let document = repaired.as_ref().unwrap_or(document);
+    let Some(enumeration) = expected_variant_enum(document, dot, declarations) else {
+        return vec![];
+    };
+    declarations.iter().filter(|item| {
+        item.kind == Kind::EnumMember
+            && item.owner.as_deref() == Some(enumeration.name.as_str())
+            && item.namespace == enumeration.namespace
+            && item.target.path == enumeration.target.path
+    }).map(as_completion).collect()
+}
+
+fn expected_variant_enum<'a>(document: &Document, dot: usize, declarations: &'a [Declaration]) -> Option<&'a Declaration> {
+    let token = document.tree.root_node().descendant_for_byte_range(dot, dot + 1)?;
+    let mut expression = token.parent().filter(|node| node.kind() == "implicit_variant")?;
+    while let Some(parent) = expression.parent().filter(|node| {
+        node.kind() == "primary" || node.kind() == "construct_expr" && node.named_child(0) == Some(expression)
+    }) {
+        expression = parent;
+    }
+    let context = expression.parent()?;
+    let ty = match context.kind() {
+        "let_statement" | "const_item" if field_of(expression, "value").is_some() => {
+            context.child_by_field_name("type")
+        }
+        "match_arm" if field_of(expression, "pattern").is_some() => {
+            let matcher = context.parent().filter(|node| node.kind() == "match_expr")?;
+            return match_subject_enum(document, matcher.child_by_field_name("value")?, declarations);
+        }
+        "fn_item" if field_of(expression, "body").is_some() => context.child_by_field_name("return"),
+        "statement" if !document.text_of(context).trim_end().ends_with(';') => {
+            let body = context.parent().filter(|node| node.kind() == "block")?;
+            let tail = named_children(body).into_iter().rev().find(|node| !node.is_extra())?;
+            if tail != context {
+                return None;
+            }
+            let function = body.parent().filter(|node| node.kind() == "fn_item" && field_of(body, "body").is_some())?;
+            function.child_by_field_name("return")
+        }
+        "return_expr" => {
+            let mut owner = context.parent()?;
+            loop {
+                match owner.kind() {
+                    "fn_item" => break owner.child_by_field_name("return"),
+                    "closure" | "call_block_expr" | "quote_expr" | "test_item" | "prop_item" => return None,
+                    _ => owner = owner.parent()?,
+                }
+            }
+        }
+        _ => None,
+    }?;
+    unique_enum(document.text_of(ty), declarations)
 }
 
 /// The field named by a struct or enum variant constructor or pattern.
@@ -2671,6 +2747,40 @@ mod tests {
     }
 
     const MODEL: &str = "struct Config { root: str, offline: bool }\nfn Config.load(path: str) -> Config {}\nstruct Vm { heap: Heap }\nstruct Heap { objs: Vec<u64> }\nenum Part { Sym { set: u32 }, Nothing }\nextern service Sys {\n    fn status(row: [u8]) = \"thorn_status\";\n}\n";
+
+    #[test]
+    fn completes_leading_dot_variants_from_the_expected_enum() {
+        let model = "namespace model;\nenum Choice { First, Second { value: u64 } }\nenum Unrelated { Third }\n";
+        let other = "namespace other;\nenum Choice { Fourth }\n";
+        for source in [
+            "fn choose() -> model.Choice { .| }",
+            "fn choose() -> model.Choice { return .F| }",
+            "fn choose() { let value: model.Choice = .| }",
+            "fn use_choice(value: model.Choice) -> u64 { match value { .| => 0u64 } }",
+        ] {
+            assert_eq!(
+                completions(&[("model.blood", model), ("other.blood", other), ("main.blood", source)], "main.blood"),
+                ["First:EnumMember", "Second:EnumMember"], "{source}",
+            );
+        }
+    }
+
+    #[test]
+    fn leading_dot_completion_requires_an_unambiguous_enum_context() {
+        let model = "enum Choice { First, Second }\nstruct Record {}\n";
+        for source in [
+            "fn f() { let value = .| }",
+            "fn f() -> Record { .| }",
+            "fn f() -> Choice { .|; .First }",
+            "fn f() -> Choice { let text = \".|Greeter\"; .First }",
+            "fn f() -> Choice { run() { x => return .| }; .First }",
+        ] {
+            assert!(completions(&[("model.blood", model), ("main.blood", source)], "main.blood").is_empty(), "{source}");
+        }
+        let files = [("model.blood", model), ("other.blood", "namespace other;\nenum Choice { Third }\n"),
+            ("main.blood", "fn f() -> Choice { .| }")];
+        assert!(completions(&files, "main.blood").is_empty());
+    }
 
     #[test]
     fn completes_fields_and_methods_of_a_typed_local() {

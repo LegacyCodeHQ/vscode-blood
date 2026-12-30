@@ -83,6 +83,8 @@ by name and skip parsing closed files that cannot contain the selected name.
   Definition substitute explicit named arguments for fields declared directly
   as a type parameter. Nested type substitutions and compiler-wide type
   inference are outside this support.
+- Leading-dot enum completion suggests variants when a return type, an
+  annotated binding, or a match subject identifies a unique workspace enum.
 - Trait methods on concrete values: completion includes instance methods from
   explicit, non-generic workspace impls, with the trait name, call signature,
   and doc comments. Go to Definition on a uniquely matched trait dot call can
