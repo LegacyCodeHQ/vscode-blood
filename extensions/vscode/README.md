@@ -26,10 +26,10 @@ Blood programs with source breakpoints on macOS and Linux.
 
 Syntax highlighting, bracket matching, and snippets are available without the
 compiler. The extension bundles Anomaly's
-[TextMate grammar from Blood v0.0.24](https://github.com/anomalyco/blood/tree/v0.0.24/editors/textmate)
+[TextMate grammar from Blood v0.0.27](https://github.com/anomalyco/blood/tree/v0.0.27/editors/textmate)
 under its [MIT license](https://github.com/LegacyCodeHQ/vscode-blood/blob/main/extensions/vscode/syntaxes/LICENSE).
-The grammar is byte-for-byte identical in Blood v0.0.27. The standalone server
-uses the separate upstream Tree-sitter grammar.
+The grammar is byte-for-byte identical to Blood v0.0.24. The standalone
+server uses the separate upstream Tree-sitter grammar.
 
 ## Language server
 
