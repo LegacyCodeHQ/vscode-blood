@@ -98,10 +98,17 @@
     "configuration": {
       "title": "Blood",
       "properties": {
+        "blood.debug.adapter": {
+          "type": "string",
+          "enum": ["lldb-dap", "codelldb"],
+          "default": "lldb-dap",
+          "scope": "resource",
+          "description": "Debug adapter for Blood launches. CodeLLDB requires the vadimcn.vscode-lldb extension."
+        },
         "blood.debug.adapterPath": {
           "type": "string",
           "default": "",
-          "description": "Path to lldb-dap. Leave empty to find it through PATH or Xcode."
+          "description": "Path to lldb-dap when selected as the debug adapter. Leave empty to find it through PATH or Xcode."
         },
         "blood.lint.onSave": {
           "type": "boolean",

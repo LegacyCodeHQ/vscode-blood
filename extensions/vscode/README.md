@@ -138,11 +138,14 @@ ambiguous references, conflicting names, and edits outside the workspace folder.
 
 ## Debugging
 
-On macOS or Linux, install `lldb-dap` and open a runnable Blood package. Set a
-line breakpoint in the gutter of a `.blood` file, then choose **Debug Blood program** in Run and
-Debug. The extension builds with `blood build --dev --symbols` and launches the
-program in LLDB. Set `blood.debug.adapterPath` if the adapter is outside PATH
-and Xcode's toolchain.
+Open a runnable Blood package on macOS or Linux. Set a line breakpoint in the
+gutter of a `.blood` file, then choose **Debug Blood program** in Run and Debug.
+The extension builds the program with `blood build --dev --symbols`.
+
+On Linux, install and enable the [CodeLLDB extension](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb)
+and set `"blood.debug.adapter": "codelldb"` to see Blood arguments and locals
+in the Variables pane. The default adapter is `lldb-dap`. Set
+`blood.debug.adapterPath` if `lldb-dap` is outside PATH and Xcode's toolchain.
 
 ## Tasks and snippets
 

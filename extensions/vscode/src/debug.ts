@@ -4,7 +4,8 @@ import { access, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { CancellationToken, DebugAdapterExecutable, DebugSession, Disposable, ProgressLocation, Uri, debug, window, workspace } from "vscode";
+import { CancellationToken, DebugAdapterExecutable, DebugAdapterTrackerFactory, DebugSession, Disposable, ProgressLocation, Uri, debug, extensions, window, workspace } from "vscode";
+import { BloodDebugAdapter, CODELLDB_EXTENSION, CODELLDB_TYPE, debugAdapterConfiguration } from "./debugAdapter";
 import { parseTestExecutable, testExportArguments } from "./debugTest";
 import { findOnPath } from "./server";
 import { bloodExecutable, bloodProject, projectRoots, runBlood, saveBloodProject } from "./toolchain";
@@ -59,13 +60,25 @@ export async function debugBloodTest(root: Uri, name: string, seed: string | und
   }
 }
 
-async function findAdapter(resource: Uri): Promise<string | undefined> {
-  const configured = workspace.getConfiguration("blood", resource).get<string>("debug.adapterPath");
-  if (configured) return configured;
+async function findLldbDap(): Promise<string | undefined> {
   const onPath = findOnPath(process.env.PATH, process.platform, "lldb-dap");
   if (onPath || process.platform !== "darwin") return onPath;
   return promisify(execFile)("/usr/bin/xcrun", ["--find", "lldb-dap"])
     .then(({ stdout }) => stdout.trim(), () => undefined);
+}
+
+async function findAdapter(resource: Uri): Promise<BloodDebugAdapter> {
+  const settings = workspace.getConfiguration("blood", resource);
+  if (settings.get("debug.adapter") === "codelldb") {
+    const extension = extensions.getExtension(CODELLDB_EXTENSION);
+    if (!extension) throw new Error(`Install and enable CodeLLDB (${CODELLDB_EXTENSION}) to use blood.debug.adapter = codelldb.`);
+    await extension.activate();
+    return { kind: "codelldb" };
+  }
+  const path = settings.get<string>("debug.adapterPath") || await findLldbDap();
+  if (!path) throw new Error("Install lldb-dap or set blood.debug.adapterPath.");
+  await access(path);
+  return { kind: "lldb-dap", path };
 }
 
 export function registerDebugging(): Disposable {
@@ -92,8 +105,6 @@ export function registerDebugging(): Disposable {
         const compiler = bloodExecutable(root);
         if (!compiler) throw new Error("Install Blood or set blood.compiler.path.");
         const adapter = await findAdapter(root);
-        if (!adapter) throw new Error("Install lldb-dap or set blood.debug.adapterPath.");
-        await access(adapter);
         if (!await (test ? saveBloodProject(root) : workspace.saveAll()) || isCancelled()) return undefined;
 
         const buildDir = await mkdtemp(join(tmpdir(), "blood-debug-"));
@@ -136,11 +147,9 @@ export function registerDebugging(): Disposable {
           return undefined;
         }
         const canonicalRoot = await realpath(root.fsPath);
-        const sourceMap = canonicalRoot === root.fsPath ? [[".", root.fsPath]]
-          : [[canonicalRoot, root.fsPath], [".", root.fsPath]];
         return {
-          ...config, program, cwd: config.cwd || root.fsPath, ...testLaunch, sourceMap,
-          __bloodAdapter: adapter, __bloodBuild: dir,
+          ...config, program, cwd: config.cwd || root.fsPath, ...testLaunch,
+          ...debugAdapterConfiguration(adapter, root.fsPath, canonicalRoot), __bloodBuild: dir,
         };
       } catch (error) {
         await clean(dir);
@@ -154,7 +163,7 @@ export function registerDebugging(): Disposable {
       return new DebugAdapterExecutable(session.configuration.__bloodAdapter);
     },
   });
-  const tracker = debug.registerDebugAdapterTrackerFactory(TYPE, {
+  const testTracker: DebugAdapterTrackerFactory = {
     createDebugAdapterTracker(session) {
       const test = testSessions.get(session.configuration.__bloodTest);
       if (!test) return;
@@ -166,10 +175,12 @@ export function registerDebugging(): Disposable {
         },
       };
     },
-  });
-  return Disposable.from(provider, factory, tracker, output,
+  };
+  return Disposable.from(provider, factory, output,
+    debug.registerDebugAdapterTrackerFactory(TYPE, testTracker),
+    debug.registerDebugAdapterTrackerFactory(CODELLDB_TYPE, testTracker),
     debug.onDidTerminateDebugSession(session => {
-      if (session.type === TYPE) void clean(session.configuration.__bloodBuild).catch(() => {});
+      void clean(session.configuration.__bloodBuild).catch(() => {});
     }),
     { dispose: () => { for (const dir of builds) void clean(dir).catch(() => {}); } });
 }
