@@ -38,6 +38,13 @@ use analysis::Workspace;
 use compiler::Compiler;
 use semantic::Highlights;
 
+struct PendingTypeProbe {
+    revision: u64,
+    binding: analysis::Target,
+    request: Request,
+    fallback: Response,
+}
+
 const HELP: &str = "\
 A language server for Blood.
 
@@ -142,7 +149,7 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
             .and_then(|action| action.honors_change_annotations).unwrap_or(false);
     let mut workspace = Workspace::new();
     let (probe_output, probes) = crossbeam_channel::unbounded::<Option<String>>();
-    let mut pending_probe: Option<(u64, analysis::Target, Request, Response)> = None;
+    let mut pending_probe: Option<PendingTypeProbe> = None;
     let mut inferred_types = HashMap::new();
     let mut workspace_revision = 0;
     let colors = Highlights::new();
@@ -195,12 +202,13 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 continue;
             }
             recv(probes) -> result => {
-                if let (Ok(ty), Some((revision, binding, request, fallback))) = (result, pending_probe.take()) {
+                if let (Ok(ty), Some(PendingTypeProbe { revision, binding, request, fallback })) = (result, pending_probe.take()) {
                     let reply = if revision == workspace_revision {
-                        inferred_types.insert(binding.clone(), ty.clone());
                         if let Some(ty) = ty {
-                            inferred_hover(&workspace, &binding, Some(&ty), fallback)
-                        } else if let Some(compiler) = compiler.as_mut() {
+                            let reply = inferred_response(&workspace, &request, &binding, &ty, fallback);
+                            inferred_types.insert(binding, ty);
+                            reply
+                        } else if request.method == HoverRequest::METHOD && let Some(compiler) = compiler.as_mut() {
                             match compiler.navigate(request, fallback, vec![]) {
                                 Ok(()) => continue,
                                 Err(fallback) => fallback,
@@ -209,7 +217,7 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                             fallback
                         }
                     } else {
-                        Response::new_ok(fallback.id, Option::<Hover>::None)
+                        Response::new_ok(fallback.id, serde_json::Value::Null)
                     };
                     connection.sender.send(reply.into())?;
                 }
@@ -243,8 +251,7 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                     connection.sender.send(Response::new_ok(request.id, actions).into())?;
                     continue;
                 }
-                let navigation = matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD);
-                if !navigation {
+                if !matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD | Completion::METHOD) {
                     let response = handle_request(&workspace, &colors, request, versioned_edits, compiler_executable.as_deref());
                     connection.sender.send(response.into())?;
                     continue;
@@ -256,22 +263,21 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                 } else {
                     (handle_request(&workspace, &colors, request.clone(), versioned_edits, compiler_executable.as_deref()), vec![])
                 };
-                if request.method == HoverRequest::METHOD
-                    && let Some(executable) = compiler_executable.as_ref()
-                    && let Some(probe) = hover_probe(&workspace, &request)
+                if let Some(executable) = compiler_executable.as_ref()
+                    && let Some(probe) = expression_type_probe(&workspace, &request)
                 {
                     if let Some(ty) = inferred_types.get(&probe.binding) {
-                        if ty.is_some() {
-                            connection.sender.send(inferred_hover(&workspace, &probe.binding, ty.as_deref(), response).into())?;
-                            continue;
-                        }
+                        connection.sender.send(inferred_response(&workspace, &request, &probe.binding, ty, response).into())?;
+                        continue;
                     } else if pending_probe.is_none()
                         && let Some(root) = workspace.validation_root(&probe.binding.path)
                     {
                         let root = root.to_path_buf();
-                        let documents = workspace.documents_with_edits(&[probe.edit]).into_iter()
+                        let documents = workspace.documents_with_edits(&probe.edits).into_iter()
                             .filter(|(path, _)| path.starts_with(&root)).collect();
-                        pending_probe = Some((workspace_revision, probe.binding, request, response));
+                        pending_probe = Some(PendingTypeProbe {
+                            revision: workspace_revision, binding: probe.binding, request, fallback: response,
+                        });
                         let executable = executable.clone();
                         let output = probe_output.clone();
                         std::thread::spawn(move || {
@@ -280,7 +286,9 @@ fn serve(connection: Connection, executable: Option<&OsStr>) -> Result<(), Box<d
                         continue;
                     }
                 }
-                let response = if let Some(compiler) = compiler.as_mut() {
+                let response = if matches!(request.method.as_str(), GotoDefinition::METHOD | HoverRequest::METHOD)
+                    && let Some(compiler) = compiler.as_mut()
+                {
                     match compiler.navigate(request, response, trait_origins) {
                         Ok(()) => continue,
                         Err(fallback) => fallback,
@@ -410,7 +418,7 @@ fn handle_request(workspace: &Workspace, colors: &Highlights, request: Request, 
         Completion::METHOD => {
             let result = serde_json::from_value::<CompletionParams>(request.params)
                 .ok()
-                .map(|params| CompletionResponse::Array(completions(workspace, params)));
+                .map(|params| CompletionResponse::Array(completions(workspace, params, None)));
             Response::new_ok(request.id, result)
         }
         DocumentHighlightRequest::METHOD => {
@@ -746,16 +754,32 @@ fn hover(workspace: &Workspace, params: HoverParams) -> Option<Hover> {
     Some(Hover { contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value }), range: None })
 }
 
-fn hover_probe(workspace: &Workspace, request: &Request) -> Option<analysis::TypeProbe> {
-    let position = serde_json::from_value::<HoverParams>(request.params.clone()).ok()?.text_document_position_params;
+fn expression_type_probe(workspace: &Workspace, request: &Request) -> Option<analysis::TypeProbe> {
+    let for_completion = match request.method.as_str() {
+        Completion::METHOD => true,
+        HoverRequest::METHOD => false,
+        _ => return None,
+    };
+    let position = serde_json::from_value::<TextDocumentPositionParams>(request.params.clone()).ok()?;
     let path = path_of(&position.text_document.uri)?;
     let offset = workspace.document(&path)?.offset(position.position.line, position.position.character);
-    workspace.hover_type_probe(&path, offset)
+    if for_completion {
+        workspace.completion_type_probe(&path, offset)
+    } else {
+        workspace.hover_type_probe(&path, offset)
+    }
 }
 
-fn inferred_hover(workspace: &Workspace, binding: &analysis::Target, ty: Option<&str>, mut fallback: Response) -> Response {
-    if let Some(ty) = ty
-        && let Some(document) = workspace.document(&binding.path)
+fn inferred_response(workspace: &Workspace, request: &Request, binding: &analysis::Target,
+    ty: &str, mut fallback: Response) -> Response {
+    if request.method == Completion::METHOD {
+        let members = serde_json::from_value::<CompletionParams>(request.params.clone()).ok()
+            .map_or_else(Vec::new, |params| completions(workspace, params, Some(ty)));
+        return if members.is_empty() { fallback } else {
+            Response::new_ok(fallback.id, CompletionResponse::Array(members))
+        };
+    }
+    if let Some(document) = workspace.document(&binding.path)
         && let Ok(result) = &mut fallback.response_result
         && let Some(value) = result.pointer_mut("/contents/value")
     {
@@ -766,14 +790,16 @@ fn inferred_hover(workspace: &Workspace, binding: &analysis::Target, ty: Option<
     fallback
 }
 
-fn completions(workspace: &Workspace, params: CompletionParams) -> Vec<CompletionItem> {
+fn completions(workspace: &Workspace, params: CompletionParams, receiver: Option<&str>) -> Vec<CompletionItem> {
     let position = params.text_document_position;
     let Some(path) = path_of(&position.text_document.uri) else { return vec![] };
     let Some(document) = workspace.document(&path) else { return vec![] };
     let offset = document.offset(position.position.line, position.position.character);
-    workspace
-        .completions(&path, offset)
-        .into_iter()
+    let items = match receiver {
+        Some(ty) => workspace.completions_with_receiver_type(&path, offset, ty),
+        None => workspace.completions(&path, offset),
+    };
+    items.into_iter()
         .map(|c| {
             let label_details = c.origin.map(|description| {
                 let detail = c.detail.as_deref()
@@ -852,7 +878,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn compiler_hover_resolves_an_instantiated_generic_without_editing_the_source() {
+    fn compiler_hover_and_completion_resolve_an_instantiated_generic_without_editing_the_source() {
         let source = std::env::temp_dir().join(format!("blood-ls-hover-probe-{}", std::process::id()));
         fs::create_dir(&source).unwrap();
         let source = ValidationDirectory(source.canonicalize().unwrap());
@@ -866,6 +892,7 @@ mod tests {
         fs::write(&compiler, r#"#!/bin/sh
 [ "$1" != lsp ] || exit 0
 grep -Fq 'else { $blood_lsp_type_probe }' main.blood || exit 1
+if grep -Eq '^[ ]+inferred\.$' main.blood; then exit 1; fi
 cat <<'JSON'
 {"diagnostics":["[check] rejected typed_hole: $blood_lsp_type_probe : probe.Record (probe.read) at main.blood:5:77 (expr 6)"]}
 JSON
@@ -887,11 +914,23 @@ exit 1
         }))).unwrap();
         let Message::Response(reply) = client.receiver.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
             else { panic!("expected hover response") };
+        let unfinished = text.replace("inferred.magnitude", "inferred.");
+        client.sender.send(notify("textDocument/didChange", json!({
+            "textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": unfinished}],
+        }))).unwrap();
+        client.sender.send(request(4, "textDocument/completion", json!({
+            "textDocument": {"uri": uri}, "position": {"line": 5, "character": 13},
+        }))).unwrap();
+        let Message::Response(completions) = client.receiver.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+            else { panic!("expected completion response") };
         client.sender.send(request(3, "shutdown", json!(null))).unwrap();
         client.receiver.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         client.sender.send(notify("exit", json!(null))).unwrap();
         thread.join().unwrap();
         assert_eq!(reply.response_result.unwrap()["contents"]["value"], "```blood\nlet inferred: probe.Record\n```");
+        let completions = completions.response_result.unwrap();
+        assert_eq!(completions[0]["label"], "magnitude");
+        assert_eq!(completions[0]["detail"], "u64");
         assert_eq!(fs::read_to_string(main).unwrap(), text);
     }
 

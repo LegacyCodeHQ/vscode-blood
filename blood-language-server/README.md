@@ -64,7 +64,10 @@ It indexes every `.blood` file in the workspace and supports:
   types.
 - Completion after a `.`: the fields and methods of a local's declared type,
   following fields through chains such as `vm.heap.`; an enum's variants; a
-  service's operations; and a namespace's declarations. For a workspace struct
+  service's operations; and a namespace's declarations. With Blood configured,
+  member completion can also use the compiler's inferred type for an
+  unannotated local, including when the editor buffer ends in a bare dot.
+  For a workspace struct
   such as `Box<Item>`, completion and Go to Type Definition substitute explicit
   named arguments for fields declared directly as a type parameter. Nested
   type substitutions and compiler-wide type inference are outside this support.

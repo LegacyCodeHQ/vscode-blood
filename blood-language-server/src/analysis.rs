@@ -119,7 +119,7 @@ pub struct SourceEdit {
 
 pub struct TypeProbe {
     pub binding: Target,
-    pub edit: SourceEdit,
+    pub edits: Vec<SourceEdit>,
 }
 
 /// A verified edit plan and whether it must also pass a whole-workspace Blood compiler check
@@ -694,12 +694,11 @@ impl Workspace {
         }
     }
 
-    /// Names to suggest at `offset`: the locals in scope there, then every top-level declaration
-    /// in the workspace. After a `.` it suggests nothing yet.
+    /// Names to suggest at `offset`: locals and workspace declarations, or members after a dot.
     pub fn completions(&self, path: &Path, offset: usize) -> Vec<Completion> {
         let Some(document) = self.documents.get(path) else { return vec![] };
         let text = &document.text;
-        let start = text[..offset].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len();
+        let start = completion_word_start(text, offset);
         if text[..start].ends_with('.') {
             return self.member_completions(document, start - 1);
         }
@@ -728,45 +727,14 @@ impl Workspace {
     /// Suggestions after the `.` at `dot`, from what the path before it names: a local's type, a
     /// type's members, or a namespace's declarations.
     fn member_completions(&self, document: &Document, dot: usize) -> Vec<Completion> {
-        let before = &document.text[..dot];
-        let path_start = before
-            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-            .len();
-        let path = before[path_start..].trim_start_matches('.');
-        let segments: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+        let (start, segments) = member_path(document, dot);
         let Some((first, rest)) = segments.split_first() else { return vec![] };
         let declarations = self.declarations();
-        let as_completion = |d: &Declaration| Completion {
-            label: d.name.clone(),
-            kind: if d.kind == Kind::ImplMethod { Kind::Method } else { d.kind },
-            detail: d.detail.clone(),
-            documentation: None,
-            origin: None,
-        };
-
-        let root = document.tree.root_node();
-        let first_start = path_start + (before[path_start..].len() - path.len());
-        let local = root
-            .descendant_for_byte_range(first_start, first_start + first.len())
-            .and_then(|node| {
-                visible_locals(node, first_start)
-                    .into_iter()
-                    .find(|b| strip_raw(document.text_of(*b)) == *first)
-            });
-
-        if let Some(binding) = local {
+        if let Some(binding) = member_binding(document, start, first) {
             let Some(receiver) = self.local_member_receiver(document, binding, rest, &declarations) else {
                 return vec![];
             };
-            return members_of_type(&declarations, &receiver).into_iter().map(|member| {
-                let mut completion = as_completion(member);
-                if member.kind == Kind::Field {
-                    completion.detail = self.member_value_type(&declarations, &receiver, member);
-                } else if member.kind == Kind::ImplMethod {
-                    self.describe_trait_completion(member, &declarations, &mut completion);
-                }
-                completion
-            }).collect();
+            return self.completions_of_type(&declarations, &receiver);
         }
 
         let last = segments.last().expect("a path has a segment");
@@ -785,6 +753,49 @@ impl Workspace {
             .filter(|d| d.owner.is_none() && d.namespace.as_deref() == Some(namespace.as_str()))
             .map(as_completion)
             .collect()
+    }
+
+    pub fn completion_type_probe(&self, path: &Path, offset: usize) -> Option<TypeProbe> {
+        let document = self.document(path)?;
+        let start = completion_word_start(&document.text, offset);
+        let dot = document.text[..start].strip_suffix('.')?.len();
+        let (first_start, names) = member_path(document, dot);
+        let binding = member_binding(document, first_start, names.first()?)?;
+        let mut probe = self.binding_type_probe(path, document, binding, &self.declarations())?;
+        // A bare dot is a syntax error before Blood can type-check the initializer.
+        // Finish the member in the temporary document with an unknown name.
+        if offset == start && !document.text.as_bytes().get(start)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            probe.edits.push(SourceEdit {
+                target: Target { path: path.to_path_buf(), start, end: start },
+                replacement: "blood_lsp_incomplete_member".to_string(),
+            });
+        }
+        Some(probe)
+    }
+
+    pub fn completions_with_receiver_type(&self, path: &Path, offset: usize, ty: &str) -> Vec<Completion> {
+        let Some(document) = self.document(path) else { return vec![] };
+        let start = completion_word_start(&document.text, offset);
+        let Some(before) = document.text[..start].strip_suffix('.') else { return vec![] };
+        let (_, names) = member_path(document, before.len());
+        let Some((_, fields)) = names.split_first() else { return vec![] };
+        let declarations = self.declarations();
+        self.member_receiver(ty.to_string(), fields, &declarations)
+            .map_or_else(Vec::new, |receiver| self.completions_of_type(&declarations, &receiver))
+    }
+
+    fn completions_of_type(&self, declarations: &[Declaration], receiver: &str) -> Vec<Completion> {
+        members_of_type(declarations, receiver).into_iter().map(|member| {
+            let mut completion = as_completion(member);
+            if member.kind == Kind::Field {
+                completion.detail = self.member_value_type(declarations, receiver, member);
+            } else if member.kind == Kind::ImplMethod {
+                self.describe_trait_completion(member, declarations, &mut completion);
+            }
+            completion
+        }).collect()
     }
 
     fn describe_trait_completion(&self, member: &Declaration, declarations: &[Declaration], completion: &mut Completion) {
@@ -873,10 +884,10 @@ impl Workspace {
         }
         Some(TypeProbe {
             binding: target(path, binding),
-            edit: SourceEdit {
+            edits: vec![SourceEdit {
                 target: target(path, value),
                 replacement: format!("if true {{ {} }} else {{ ${} }}", document.text_of(value), crate::type_probe::HOLE),
-            },
+            }],
         })
     }
 
@@ -1015,7 +1026,10 @@ impl Workspace {
 
     /// Follow a local's type through its fields, retaining explicit type arguments.
     fn local_member_receiver(&self, document: &Document, binding: Node, fields: &[&str], declarations: &[Declaration]) -> Option<String> {
-        let mut receiver = type_of_let(document, binding, declarations)?;
+        self.member_receiver(type_of_let(document, binding, declarations)?, fields, declarations)
+    }
+
+    fn member_receiver(&self, mut receiver: String, fields: &[&str], declarations: &[Declaration]) -> Option<String> {
         for name in fields {
             let members = members_of_type(declarations, &receiver);
             let mut fields = members.into_iter().filter(|member| member.kind == Kind::Field && member.name == *name);
@@ -1498,6 +1512,33 @@ fn binding_owner(binding: Node) -> Option<Node> {
 fn binding_type(document: &Document, binding: Node) -> Option<String> {
     let typed = binding_owner(binding)?.child_by_field_name("type")?;
     Some(document.text_of(typed).to_string())
+}
+
+fn completion_word_start(text: &str, offset: usize) -> usize {
+    text[..offset].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len()
+}
+
+fn member_path(document: &Document, dot: usize) -> (usize, Vec<&str>) {
+    let before = &document.text[..dot];
+    let tail = before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.').len();
+    let path = before[tail..].trim_start_matches('.');
+    let start = before.len() - path.len();
+    (start, path.split('.').filter(|segment| !segment.is_empty()).collect())
+}
+
+fn member_binding<'a>(document: &'a Document, start: usize, first: &str) -> Option<Node<'a>> {
+    let node = document.tree.root_node().descendant_for_byte_range(start, start + first.len())?;
+    visible_locals(node, start).into_iter().find(|binding| strip_raw(document.text_of(*binding)) == first)
+}
+
+fn as_completion(declaration: &Declaration) -> Completion {
+    Completion {
+        label: declaration.name.clone(),
+        kind: if declaration.kind == Kind::ImplMethod { Kind::Method } else { declaration.kind },
+        detail: declaration.detail.clone(),
+        documentation: None,
+        origin: None,
+    }
 }
 
 fn members_of_type<'a>(declarations: &'a [Declaration], ty: &str) -> Vec<&'a Declaration> {
