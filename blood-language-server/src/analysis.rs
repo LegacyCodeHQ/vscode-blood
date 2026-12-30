@@ -117,6 +117,11 @@ pub struct SourceEdit {
     pub replacement: String,
 }
 
+pub struct TypeProbe {
+    pub binding: Target,
+    pub edit: SourceEdit,
+}
+
 /// A verified edit plan and whether it must also pass a whole-workspace Blood compiler check
 /// before the edit is offered.
 pub struct RenameResult {
@@ -835,6 +840,44 @@ impl Workspace {
             text.push_str(&docs);
         }
         Some(text)
+    }
+
+    pub fn hover_type_probe(&self, path: &Path, offset: usize) -> Option<TypeProbe> {
+        let document = self.document(path)?;
+        let name = name_at(document, offset)?;
+        let declarations = self.declarations();
+        let binding = self.resolve(&declarations, path, document, name).into_iter().next()?;
+        if binding.path != path {
+            return None;
+        }
+        self.binding_type_probe(path, document, name_at(document, binding.start)?, &declarations)
+    }
+
+    fn binding_type_probe(&self, path: &Path, document: &Document, binding: Node,
+        declarations: &[Declaration]) -> Option<TypeProbe> {
+        let statement = binding_owner(binding)?;
+        if statement.kind() != "let_statement"
+            || statement.child_by_field_name("pattern")?.byte_range() != binding.byte_range()
+            || statement.child_by_field_name("type").is_some() || document.text.contains(crate::type_probe::HOLE)
+        {
+            return None;
+        }
+        let value = statement.child_by_field_name("value").filter(|node| !node.has_error())?;
+        if value_type(document, binding, declarations).is_some() {
+            let function = called_function(document, unwrap_value(value)?, declarations)?;
+            let home = self.document(&function.target.path)?;
+            let item = name_at(home, function.target.start)?.parent()?;
+            if !named_children(item).iter().any(|child| child.kind() == "type_parameters") {
+                return None;
+            }
+        }
+        Some(TypeProbe {
+            binding: target(path, binding),
+            edit: SourceEdit {
+                target: target(path, value),
+                replacement: format!("if true {{ {} }} else {{ ${} }}", document.text_of(value), crate::type_probe::HOLE),
+            },
+        })
     }
 
     /// Inferred types for simple, unannotated `let` bindings in the requested byte range.
@@ -1563,30 +1606,34 @@ fn doc_comment(document: &Document, item: Node) -> String {
 /// type, as in `let c = Config { … }` or `let c = load(path)`.
 fn value_type(document: &Document, binding: Node, declarations: &[Declaration]) -> Option<String> {
     let statement = binding_owner(binding).filter(|p| matches!(p.kind(), "let_statement" | "let_member"))?;
-    let mut value = statement.child_by_field_name("value")?;
-    while matches!(value.kind(), "question_expr" | "primary" | "try_result_expr")
-        || value.kind() == "tuple_expr" && value.named_child_count() == 1
-    {
-        value = value.named_child(0)?;
-    }
+    let value = unwrap_value(statement.child_by_field_name("value")?)?;
     match value.kind() {
         "construct_expr" => {
             let name = value.named_child(0)?;
             dotted_names(name)?;
             Some(document.text_of(name).to_string())
         }
-        "call_expr" | "generic_call_expr" => {
-            let function = value.child_by_field_name("function")?;
-            let segments: Vec<_> = dotted_names(function)?.into_iter().map(|n| strip_raw(document.text_of(n))).collect();
-            let (name, prefix) = segments.split_last()?;
-            let owner = prefix.last().filter(|o| o.starts_with(|c: char| c.is_ascii_uppercase()));
-            declarations
-                .iter()
-                .find(|d| matches!(d.kind, Kind::Function | Kind::Method) && d.name == *name && d.owner.as_deref() == owner.copied())
-                .and_then(|d| d.value_type.clone())
-        }
+        "call_expr" | "generic_call_expr" => called_function(document, value, declarations)?.value_type.clone(),
         _ => None,
     }
+}
+
+fn unwrap_value(mut value: Node<'_>) -> Option<Node<'_>> {
+    while matches!(value.kind(), "question_expr" | "primary" | "try_result_expr")
+        || value.kind() == "tuple_expr" && value.named_child_count() == 1
+    {
+        value = value.named_child(0)?;
+    }
+    Some(value)
+}
+
+fn called_function<'a>(document: &Document, value: Node, declarations: &'a [Declaration]) -> Option<&'a Declaration> {
+    let function = value.child_by_field_name("function")?;
+    let segments: Vec<_> = dotted_names(function)?.into_iter().map(|n| strip_raw(document.text_of(n))).collect();
+    let (name, prefix) = segments.split_last()?;
+    let owner = prefix.last().filter(|o| o.starts_with(|c: char| c.is_ascii_uppercase()));
+    declarations.iter()
+        .find(|d| matches!(d.kind, Kind::Function | Kind::Method) && d.name == *name && d.owner.as_deref() == owner.copied())
 }
 
 fn is_simple_type_path(text: &str) -> bool {

@@ -18,6 +18,9 @@ It indexes every `.blood` file in the workspace and supports:
   and local variables, parameters and pattern bindings.
 - Hover: a function's signature, a type or constant's declaration, a local's or
   field's type, and the `///` doc comment above the declaration.
+  With a Blood compiler configured, hover can also show the inferred type of
+  an unannotated local from a generic call. The check runs offline against a
+  temporary copy of the workspace.
 - Go to Type Definition: jump from a workspace value, field, or call to the
   declaration of its resolved type.
 - Inlay hints: show inferred types for simple local bindings whose value is a
