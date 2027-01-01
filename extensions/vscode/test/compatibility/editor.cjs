@@ -506,10 +506,12 @@ async function checkScopedTests(root) {
   const fixture = mkdtempSync(join(dirname(root.fsPath), 'scoped-tests-'));
   const destination = join(root.fsPath, 'scoped-tests');
   const files = {
-    'workspace.blood': 'Workspace { members: ["app", "shared", "unrelated"], default: ["app"] }\n',
+    'workspace.blood': 'Workspace { members: ["app", "peer", "shared", "unrelated"], default: ["app"] }\n',
     'app/package.blood': 'Package { name: "app", entry: "app.main", deps: [Dep { name: "shared", source: .Workspace }] }\n',
     'app/main.blood': 'namespace app; fn main() {}\n',
     'app/app_tests.blood': 'namespace app;\ntest "isolated access" { assert shared.value() == 42u64 }\ntest "sibling case" { assert false }\n',
+    'peer/package.blood': 'Package { name: "peer" }\n',
+    'peer/peer_tests.blood': 'namespace peer;\ntest "independent check" { assert true }\n',
     'shared/package.blood': 'Package { name: "shared" }\n',
     'shared/lib.blood': 'namespace shared; pub fn value() -> u64 { 42u64 }\n',
     'unrelated/package.blood': 'Package { name: "unrelated" }\n',
@@ -548,19 +550,50 @@ async function checkScopedTests(root) {
       await vscode.commands.executeCommand('testing.refreshTests');
       return existsSync(wrapper + '.list');
     }, 'Test Explorer did not fall back to package discovery');
+    const testId = (file, name) => until(async () => {
+      const ids = await vscode.commands.executeCommand('vscode.testing.getTestsInFile',
+        vscode.Uri.file(join(destination, file)));
+      return ids.find(parts => parts.at(-1).endsWith(JSON.stringify(name) + ']'))?.join('\0');
+    }, `Test Explorer did not discover ${name}`);
+    const app = await testId('app/app_tests.blood', 'app.isolated access');
+    const peer = await testId('peer/peer_tests.blood', 'peer.independent check');
+    const resultFile = wrapper + '.result';
+    const run = async (command, ...args) => {
+      if (existsSync(resultFile)) unlinkSync(resultFile);
+      await vscode.commands.executeCommand(command, ...args);
+      return until(() => {
+        const output = existsSync(resultFile) && readFileSync(resultFile, 'utf8').trim();
+        return output && JSON.parse(output);
+      }, `Test Explorer did not run tests for ${command}`);
+    };
     const document = await vscode.workspace.openTextDocument(join(destination, 'app/app_tests.blood'));
     const editor = await vscode.window.showTextDocument(document);
     const cursor = at(document, 'test "isolated access"');
     editor.selection = new vscode.Selection(cursor, cursor);
-    await vscode.commands.executeCommand('testing.runAtCursor');
-    const report = await until(() => {
-      const file = wrapper + '.result';
-      const output = existsSync(file) && readFileSync(file, 'utf8').trim();
-      return output && JSON.parse(output);
-    }, 'Test Explorer did not run the test at the cursor');
+    const report = await run('testing.runAtCursor');
     assert.equal(report.picked, 1, JSON.stringify(report));
     assert.equal(report.passed, 1, JSON.stringify(report));
     assert.equal(report.choices[0].name, 'app.isolated access');
+
+    // VS Code's run profile group is 2. Run both discovered test IDs in the same request.
+    const pair = await run('vscode.runTestsById', 2, app, peer);
+    assert.equal(pair.picked, 2, JSON.stringify(pair));
+    assert.equal(pair.passed, 2, JSON.stringify(pair));
+    assert.deepEqual(pair.choices.map(choice => choice.name).sort(), ['app.isolated access', 'peer.independent check']);
+
+    writeFileSync(join(destination, 'shared/lib.blood'),
+      'namespace shared; pub fn value() -> u64 { missing_dependency_value() }\n');
+    const blocked = await run('vscode.runTestsById', 2, app);
+    assert.equal(blocked.ok, false, JSON.stringify(blocked));
+    assert.equal(blocked.picked, 0, JSON.stringify(blocked));
+    assert.match(blocked.refusals[0].why, /missing_dependency_value.*shared\/lib\.blood/);
+    await until(() => vscode.commands.executeCommand('vscode.peekTestError', app),
+      'Test Explorer did not attach an error to the selected test');
+    await until(async () => {
+      await vscode.commands.executeCommand('testing.openMessageInEditor');
+      return vscode.workspace.textDocuments.some(item => item.uri.scheme === 'vscode-test-data'
+        && item.uri.query === app && item.getText().includes('missing_dependency_value'));
+    }, 'Test Explorer did not display the dependency diagnostic on the selected test');
     return true;
   } finally {
     await configuration.update('compiler.path', previous, vscode.ConfigurationTarget.Workspace);
@@ -663,7 +696,7 @@ exports.run = async function () {
   verified += ', plus running only tests that reach the cursor definition';
   await checkDependencyQuickFixes(root);
   verified += ', plus dependency repair quick fixes';
-  if (!compilerOnly && await checkScopedTests(root)) verified += ', plus Test Explorer isolation from a broken sibling package';
+  if (!compilerOnly && await checkScopedTests(root)) verified += ', plus Test Explorer isolation for single and multi-package selections and dependency error reporting';
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';
   writeFileSync(process.env.BLOOD_COMPAT_EDITOR_RESULT,
     `VS Code ${vscode.version}: ${backend} passed ${verified}.\n`);
