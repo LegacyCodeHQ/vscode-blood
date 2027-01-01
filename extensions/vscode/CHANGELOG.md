@@ -3,6 +3,8 @@
 ## 0.0.30
 
 - Added manifest completion and hover for per-target `Ffi.links` settings.
+- Test Explorer discovers and runs tests in healthy packages when an unrelated
+  package fails to compile, for suites Blood v0.0.29 or newer can scope.
 - Verified both language-server backends against Blood v0.0.30. The bundled
   parser and TextMate grammar match v0.0.28.
 

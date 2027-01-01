@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } = require('node:fs');
 const { basename, dirname, join } = require('node:path');
 const vscode = require('vscode');
 
@@ -498,6 +498,75 @@ async function checkContinuousRun(root) {
   }
 }
 
+async function checkScopedTests(root) {
+  const version = execFileSync(process.env.BLOOD_COMPILER, ['--version'], { encoding: 'utf8' });
+  const [, major, minor, patch] = /^blood (\d+)\.(\d+)\.(\d+)/m.exec(version);
+  if (+major === 0 && +minor === 0 && +patch < 29) return false;
+
+  const fixture = mkdtempSync(join(dirname(root.fsPath), 'scoped-tests-'));
+  const destination = join(root.fsPath, 'scoped-tests');
+  const files = {
+    'workspace.blood': 'Workspace { members: ["app", "shared", "unrelated"], default: ["app"] }\n',
+    'app/package.blood': 'Package { name: "app", entry: "app.main", deps: [Dep { name: "shared", source: .Workspace }] }\n',
+    'app/main.blood': 'namespace app; fn main() {}\n',
+    'app/app_tests.blood': 'namespace app;\ntest "isolated access" { assert shared.value() == 42u64 }\ntest "sibling case" { assert false }\n',
+    'shared/package.blood': 'Package { name: "shared" }\n',
+    'shared/lib.blood': 'namespace shared; pub fn value() -> u64 { 42u64 }\n',
+    'unrelated/package.blood': 'Package { name: "unrelated" }\n',
+    'unrelated/main.blood': 'namespace unrelated; fn broken() { does_not_exist() }\n',
+  };
+  for (const [name, source] of Object.entries(files)) {
+    const path = join(fixture, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, source);
+  }
+
+  const wrapper = join(root.fsPath, 'scoped-compiler.sh');
+  writeFileSync(wrapper, [
+    '#!/bin/sh',
+    'if [ "$1" = test ] && [ "$PWD" = "${0%/*}/scoped-tests" ]; then',
+    '  case " $* " in',
+    '    *" --list "*" ./app/ "*) printf "%s\\n" "$*" > "$0.list" ;;',
+    '    *" --exact "*)',
+    '      result=$("$BLOOD_COMPILER" "$@")',
+    '      status=$?',
+    '      printf "%s\\n" "$result" > "$0.result"',
+    '      printf "%s\\n" "$result"',
+    '      exit "$status" ;;',
+    '  esac',
+    'fi',
+    'exec "$BLOOD_COMPILER" "$@"',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  const configuration = vscode.workspace.getConfiguration('blood', root);
+  const previous = configuration.inspect('compiler.path').workspaceValue;
+  await configuration.update('compiler.path', wrapper, vscode.ConfigurationTarget.Workspace);
+  try {
+    // Expose the fixture only after the broken package is in place.
+    renameSync(fixture, destination);
+    await until(async () => {
+      await vscode.commands.executeCommand('testing.refreshTests');
+      return existsSync(wrapper + '.list');
+    }, 'Test Explorer did not fall back to package discovery');
+    const document = await vscode.workspace.openTextDocument(join(destination, 'app/app_tests.blood'));
+    const editor = await vscode.window.showTextDocument(document);
+    const cursor = at(document, 'test "isolated access"');
+    editor.selection = new vscode.Selection(cursor, cursor);
+    await vscode.commands.executeCommand('testing.runAtCursor');
+    const report = await until(() => {
+      const file = wrapper + '.result';
+      const output = existsSync(file) && readFileSync(file, 'utf8').trim();
+      return output && JSON.parse(output);
+    }, 'Test Explorer did not run the test at the cursor');
+    assert.equal(report.picked, 1, JSON.stringify(report));
+    assert.equal(report.passed, 1, JSON.stringify(report));
+    assert.equal(report.choices[0].name, 'app.isolated access');
+    return true;
+  } finally {
+    await configuration.update('compiler.path', previous, vscode.ConfigurationTarget.Workspace);
+  }
+}
+
 exports.run = async function () {
   const compilerOnly = vscode.workspace.getConfiguration('blood').get('server.backend') === 'compiler';
   const root = vscode.workspace.workspaceFolders[0].uri;
@@ -594,6 +663,7 @@ exports.run = async function () {
   verified += ', plus running only tests that reach the cursor definition';
   await checkDependencyQuickFixes(root);
   verified += ', plus dependency repair quick fixes';
+  if (!compilerOnly && await checkScopedTests(root)) verified += ', plus Test Explorer isolation from a broken sibling package';
   const backend = compilerOnly ? 'compiler' : 'standalone + compiler';
   writeFileSync(process.env.BLOOD_COMPAT_EDITOR_RESULT,
     `VS Code ${vscode.version}: ${backend} passed ${verified}.\n`);

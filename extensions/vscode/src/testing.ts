@@ -6,16 +6,12 @@ import { changedTestFiles, continuousTests, continuousTestSelection } from "./co
 import { debugBloodTest } from "./debug";
 import { supportsTestExport } from "./debugTest";
 import { reachingTarget, reachingTestNames } from "./reachingTests";
-import { bloodExecutable, bloodProject, bloodSourceFiles, projectRoots, runBlood, saveBloodProject } from "./toolchain";
+import { bloodExecutable, bloodProject, bloodSourceFiles, projectRoots, runBlood, saveBloodProject, testPackageTargets } from "./toolchain";
 import { fixedTestProfiles, testProfileArgs } from "./testProfileArgs";
 import { recordTestReplay, replayTestArguments, replayTestCommand, type ReplayInput, type ReplayWitnesses, type TestReplay, type TestReplayMode } from "./testReplay";
 import { isSnapshotMismatch, previewTestSnapshot, SNAPSHOT_MESSAGE } from "./testSnapshot";
+import { scopedTestEntries, testRunSelection, type TestEntry } from "./testSelection";
 import { formatTestTrace, type TestTrace } from "./testTrace";
-
-interface TestEntry {
-  name: string;
-  file: string;
-}
 
 interface Choice {
   name: string;
@@ -41,6 +37,7 @@ interface Case {
   root: Uri;
   name: string;
   item: TestItem;
+  target?: string;
   replay?: TestReplay;
 }
 
@@ -108,15 +105,36 @@ export function registerTesting(): Disposable {
         continue;
       }
       try {
-        const [listing, canDebug] = await Promise.all([
-          runBlood(compiler, ["map", "--kind", "test", "--all", "--json"], root.fsPath),
+        const [listing, canDebug, packages] = await Promise.all([
+          runBlood(compiler, ["map", "--kind", "test", "--all", "--json"], root.fsPath)
+            .then(output => {
+              const entries: TestEntry[] = JSON.parse(output);
+              if (!Array.isArray(entries)) throw new Error("Blood did not return a workspace test list.");
+              return entries;
+            }).catch((error: unknown) => error),
           process.platform === "darwin" || process.platform === "linux"
             ? runBlood(compiler, ["test", "--help"], root.fsPath, AbortSignal.timeout(5000))
               .then(supportsTestExport, () => false)
             : false,
+          testPackageTargets(root),
         ]);
-        const entries = JSON.parse(listing) as TestEntry[];
-        if (!Array.isArray(entries)) throw new Error("Blood did not return a test list.");
+        let entries: TestEntry[];
+        if (Array.isArray(listing)) {
+          entries = listing;
+        } else {
+          // Keep already discovered tests visible after an edit breaks a
+          // workspace. On a cold open, ask Blood to list each package.
+          const known = controller.items.get(project.id);
+          if (known?.children.size) throw listing;
+          entries = [];
+          for (const { target } of packages) {
+            const scoped = await runBlood(compiler, ["test", "--list", "--json", target], root.fsPath)
+              .then(scopedTestEntries).catch(() => undefined);
+            if (scoped) entries.push(...scoped);
+          }
+          if (!entries.length) throw listing;
+          project.error = "Blood could only list tests from some workspace packages.";
+        }
         const files = new Map<string, { item: TestItem; source: string }>();
         for (const entry of entries) {
           if (typeof entry.name !== "string" || typeof entry.file !== "string") continue;
@@ -144,7 +162,8 @@ export function registerTesting(): Disposable {
             const line = file.source.slice(0, offset).split("\n").length - 1;
             item.range = new Range(line, 0, line, 0);
           }
-          nextCases.set(id, { root, name: entry.name, item });
+          const target = packages.find(candidate => uri.path.startsWith(candidate.folder.path + "/"))?.target;
+          nextCases.set(id, { root, name: entry.name, item, target });
           file.item.children.add(item);
         }
       } catch (error) {
@@ -283,8 +302,7 @@ export function registerTesting(): Disposable {
         }
         for (const test of group) run.started(test.item);
         try {
-          const selection = replayArgs || (trace ? [group[0].name] :
-            ["--exact", ...group.flatMap(test => ["-k", test.name])]);
+          const selection = replayArgs || (trace ? [group[0].name] : testRunSelection(group));
           const args = [...(trace ? ["--trace"] : []), ...profileArgs, ...selection];
           const report = JSON.parse(await runBlood(compiler, ["test", "--json", ...args], root.fsPath, abort.signal)) as TestReport;
           if (!report.choices) throw new Error(report.message || "Blood did not return test results.");

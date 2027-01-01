@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { dirname } from "node:path";
-import { Uri, workspace } from "vscode";
+import { dirname, relative, sep } from "node:path";
+import { RelativePattern, Uri, workspace } from "vscode";
 import { findOnPath } from "./server";
 
 const EXCLUDED = "**/{.git,.blood,node_modules,target}/**";
@@ -25,6 +25,17 @@ export async function projectRoots(): Promise<Uri[]> {
   return [...new Set(manifests.map(uri => dirname(uri.fsPath)).filter(folder =>
     !workspaces.some(parent => folder !== parent && Uri.file(folder).path.startsWith(Uri.file(parent).path + "/"))))]
     .map(folder => Uri.file(folder));
+}
+
+export async function testPackageTargets(root: Uri): Promise<{ folder: Uri; target: string }[]> {
+  const workspaceManifest = await workspace.fs.stat(Uri.joinPath(root, "workspace.blood")).then(() => true, () => false);
+  if (!workspaceManifest) return [];
+  const manifests = await workspace.findFiles(new RelativePattern(root, "**/package.blood"), EXCLUDED);
+  return manifests.filter(uri => uri.scheme === "file")
+    .map(uri => Uri.file(dirname(uri.fsPath)))
+    .filter(folder => folder.path.startsWith(root.path + "/"))
+    .sort((a, b) => b.path.length - a.path.length)
+    .map(folder => ({ folder, target: `./${relative(root.fsPath, folder.fsPath).split(sep).join("/")}/` }));
 }
 
 export async function bloodProject(resource: Uri): Promise<Uri | undefined> {

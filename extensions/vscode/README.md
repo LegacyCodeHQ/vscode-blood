@@ -66,6 +66,11 @@ and choose **Copy Replay Command**. If Blood found a smaller input, choose
 which case to copy. Run the command from the test's project folder using the
 same Blood toolchain. On Windows the command is quoted for PowerShell.
 
+With Blood v0.0.29 or newer, Test Explorer can run a selected package's tests
+even if an unrelated workspace package fails to compile. The selected package
+needs a test suite Blood recognizes, such as a `*_tests.blood` file. If
+workspace-wide discovery fails, Test Explorer tries to list tests by package.
+
 For a failed `std.test.expect` comparison, right-click the failure message in
 Test Results and choose **Update Expected Text**. The extension verifies the
 selected test in a temporary project, then shows the source diff. Choose
