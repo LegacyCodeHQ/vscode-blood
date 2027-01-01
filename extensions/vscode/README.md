@@ -137,7 +137,9 @@ packages in a read-only editor. It uses the compiler's existing package cache.
 ## Package and workspace manifests
 
 Use completion in `package.blood` or `workspace.blood` to see available
-fields, and hover over a field name to read its description.
+fields, and hover over a field name to read its description. With Blood
+0.0.29 or later, `Ffi.links` entries can apply native build and link settings
+to individual targets.
 
 Open **Quick Fix** in the saved manifest or lockfile when Blood reports a
 missing cached dependency or a lockfile that no longer matches the manifest.

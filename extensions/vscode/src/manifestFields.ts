@@ -1,4 +1,16 @@
-// Field names follow the tagged compiler's workspace/manifest/parse.blood schema.
+// Field names follow the tagged compiler's drive_core/workspace/manifest/parse.blood schema.
+const linkFields = {
+  c_sources: "Package-relative C sources to compile.",
+  include_dirs: "Package-relative directories to search for headers.",
+  c_flags: "Compiler flags for the native sources.",
+  libs: "Libraries to link.",
+  lib_dirs: "Package-relative directories to search for libraries.",
+  frameworks: "Apple framework names to link.",
+  ld_flags: "Native linker flags.",
+};
+
+const legacyLinkSections = ["common", "macos", "linux", "windows"];
+
 export const manifestFields: Record<string, Record<string, string>> = {
   Package: {
     name: "Package name used to resolve dependencies and command targets.",
@@ -60,11 +72,17 @@ export const manifestFields: Record<string, Record<string, string>> = {
   Ffi: {
     symbols: "Native symbols this package can call.",
     archives: "Prebuilt native archives pinned by target and SHA-256 checksum.",
+    links: "Native build and link settings in a list of per-target Link records.",
     common: "Native build and link settings shared by all targets.",
     macos: "Additional native build and link settings for macOS.",
     linux: "Additional native build and link settings for Linux.",
     windows: "Additional native build and link settings for Windows.",
   },
+  Link: {
+    target: "Optional target selector: apple, a lowercase OS name, or a canonical target triple. Omit it to apply to every target.",
+    ...linkFields,
+  },
+  "Ffi.LegacyLink": linkFields,
   Archive: {
     target: "Canonical Blood target name for this native archive.",
     url: "HTTPS URL for the archive, ending in `.tar.gz` or `.zip`.",
@@ -111,8 +129,10 @@ function scanManifest(file: string, source: string, offset: number) {
     const current = stack.at(-1);
     if (token.text === "{" || token.text === "[") {
       const tag = token.text === "{" ? tokens[index - 1]?.text : undefined;
+      const recordTag = tag === "Git" && current?.tag === "Grant" ? "GrantSource.Git"
+        : tag === "Link" && current?.tag === "Ffi" ? "Ffi.LegacyLink" : tag;
       const scope: RecordScope = {
-        tag: tag === "Git" && current?.tag === "Grant" ? "GrantSource.Git" : tag,
+        tag: recordTag,
         delimiter: token.text, start: token.end, end: source.length, fields: [],
       };
       stack.push(scope);
@@ -152,5 +172,12 @@ export function manifestFieldCompletions(file: string, source: string, offset: n
   if (!existingKey && (!previous || previous.text === ":" || previous.text === "." ||
     previous.text !== "{" && previous.text !== "," && !source.slice(previous.end, start).includes("\n"))) return;
   const written = new Set(scope.fields.filter(field => field !== existingKey).map(field => field.text));
+  if (tag === "Ffi") {
+    if (written.has("links")) {
+      for (const section of legacyLinkSections) written.add(section);
+    } else if (legacyLinkSections.some(section => written.has(section))) {
+      written.add("links");
+    }
+  }
   return { tag, start, end, hasColon: !!existingKey, fields: Object.keys(manifestFields[tag]).filter(key => !written.has(key)) };
 }

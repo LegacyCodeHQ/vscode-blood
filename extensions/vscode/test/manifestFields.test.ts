@@ -38,6 +38,25 @@ test("offers archive fields and explains checksum pins", () => {
   expect(manifestFieldAt("package.blood", archive, archive.indexOf("sha256") + 2)?.description).toContain("SHA-256");
 });
 
+test("completes per-target link records and keeps legacy sections separate", () => {
+  const ffi = 'Package { ffi: Ffi { li } }';
+  const entry = 'Package { ffi: Ffi { links: [Link { libs: ["m"], ta }] } }';
+  const legacy = 'Package { ffi: Ffi { macos: Link { li }, ar } }';
+  const next = 'Package { ffi: Ffi { links: [], ar } }';
+  expect(manifestFieldCompletions("package.blood", ffi, ffi.indexOf("li ") + 2)?.fields).toContain("links");
+  const linkFields = manifestFieldCompletions("package.blood", entry, entry.indexOf("ta ") + 2)?.fields;
+  expect(linkFields).toContain("target");
+  expect(linkFields).toContain("ld_flags");
+  expect(linkFields).not.toContain("libs");
+  const legacyFields = manifestFieldCompletions("package.blood", legacy, legacy.indexOf("li ") + 2)?.fields;
+  expect(legacyFields).toContain("libs");
+  expect(legacyFields).not.toContain("target");
+  expect(manifestFieldCompletions("package.blood", legacy, legacy.indexOf("ar ") + 2)?.fields).not.toContain("links");
+  expect(manifestFieldCompletions("package.blood", next, next.indexOf("ar ") + 2)?.fields).not.toContain("macos");
+  const written = entry.replace("ta }", 'target: "apple" }');
+  expect(manifestFieldAt("package.blood", written, written.indexOf("target") + 2)?.description).toContain("apple");
+});
+
 test("offers grant source keys without suggesting dependency version pins", () => {
   const grant = 'Workspace { grants: [Grant { via: ["a", "b"], so }] }';
   const grantGit = 'Workspace { grants: [Grant { source: .Git { url: "https://example.org/project", p } }] }';
