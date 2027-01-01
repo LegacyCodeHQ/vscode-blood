@@ -26,7 +26,7 @@ Blood programs with source breakpoints on macOS and Linux.
 
 Syntax highlighting, bracket matching, and snippets are available without the
 compiler. The extension bundles Anomaly's
-[TextMate grammar from Blood v0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28/editors/textmate)
+[TextMate grammar from Blood v0.0.30](https://github.com/anomalyco/blood/tree/v0.0.30/editors/textmate)
 under its [MIT license](https://github.com/LegacyCodeHQ/vscode-blood/blob/main/extensions/vscode/syntaxes/LICENSE).
 The grammar is byte-for-byte identical to Blood v0.0.24. The standalone
 server uses the separate upstream Tree-sitter grammar.
@@ -96,7 +96,7 @@ recorded replay token.
 
 **Debug Blood Test** appears only with a compiler that supports
 `blood test --emit-exe`. With a compatible compiler, select one native test,
-set a source breakpoint, and enter a seed if prompted. Blood v0.0.28 does not
+set a source breakpoint, and enter a seed if prompted. Blood v0.0.30 does not
 provide this option. Use the trace profiles to inspect VM test execution,
 including seeded failures.
 
@@ -123,7 +123,10 @@ Blood validates the full edit in a temporary copy before offering it. Callers
 that already provide the service or catch the failure need no changes.
 
 For toolchain, manifest, and source migration steps, see the
-[Blood v0.0.28 upgrade notes](https://github.com/anomalyco/blood/releases/tag/v0.0.28#upgrading-and-breaking-changes).
+[Blood v0.0.30 upgrade notes](https://github.com/anomalyco/blood/releases/tag/v0.0.30#upgrading).
+Blood v0.0.30 requires a checkout pin of at least 0.0.30 for automatic version
+selection. Follow the upgrade notes to migrate an older pin before running
+project tasks with the new compiler.
 
 ## Library source
 

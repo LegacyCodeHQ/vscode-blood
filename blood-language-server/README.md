@@ -8,7 +8,7 @@ remain gaps in the official server.
 
 A language server for [Blood](https://github.com/anomalyco/blood), built on the
 [official Anomaly Tree-sitter grammar](vendor/anomaly-blood) from Blood
-v0.0.28 at commit `c3b7430`. The compatibility suite checks the standalone
+v0.0.30 at commit `c28f090`. The compatibility suite checks the standalone
 server alongside the compiler's server on the released Blood toolchain.
 
 ## Workspace indexing

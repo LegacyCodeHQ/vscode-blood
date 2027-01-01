@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.30
+
+- Added manifest completion and hover for per-target `Ffi.links` settings.
+- Verified both language-server backends against Blood v0.0.30. The bundled
+  parser and TextMate grammar match v0.0.28.
+
 ## 0.0.28
 
 - The standalone server indexes workspaces in the background. Open files get

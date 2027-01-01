@@ -2,7 +2,7 @@
 
 Browse the [individual feature screenshots](screenshots/README.md).
 
-Use Blood v0.0.28 and a local extension build to try the demo. From the
+Use Blood v0.0.30 and a local extension build to try the demo. From the
 repository root, build the server and package the extension.
 
 ```sh
